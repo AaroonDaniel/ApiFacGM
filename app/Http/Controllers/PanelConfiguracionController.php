@@ -58,20 +58,22 @@ class PanelConfiguracionController extends Controller
         $datos = $request->validate([
             'siscod' => 'required|string|max:50|unique:sistemas_cliente,siscod',
             'sisnom' => 'required|string|max:150',
+            'sisest' => 'nullable|boolean',
         ]);
 
         $plainKey = Str::random(64);
+        $codigoNormalizado = strtoupper(trim($datos['siscod']));
 
         SistemaCliente::create([
-            'siscod'    => strtoupper(trim($datos['siscod'])),
+            'siscod'    => $codigoNormalizado,
             'sisnom'    => trim($datos['sisnom']),
-            'sisapikey' => hash('sha256', $plainKey),
-            'sisest'    => true,
+            'sisapikey' => $plainKey,
+            'sisest'    => $request->boolean('sisest'),
         ]);
 
         return redirect()
             ->route('panel.index')
-            ->with('success', "Sistema '{$datos['siscod']}' creado correctamente.")
+            ->with('success', "Sistema '{$codigoNormalizado}' creado correctamente.")
             ->with('generated_apikey', $plainKey);
     }
 
@@ -378,13 +380,14 @@ class PanelConfiguracionController extends Controller
         }
     }
 
-    public function regenerarApiKey(SistemaCliente $sistema): RedirectResponse {
+    public function regenerarApiKey(SistemaCliente $sistema): RedirectResponse
+    {
         abort_unless(app()->environment('local'), 404);
 
         $plainKey = Str::random(64);
 
         $sistema->update([
-            'sisapikey' => hash('sha256', $plainKey),
+            'sisapikey' => $plainKey,
             'sisest' => true,
         ]);
 
@@ -424,5 +427,20 @@ class PanelConfiguracionController extends Controller
         return redirect()
             ->route('panel.index')
             ->with('success', "Sistema '{$codigo}' eliminado.");
+    }
+
+    public function toggleEstadoSistema(SistemaCliente $sistema): RedirectResponse
+    {
+        abort_unless(app()->environment('local'), 404);
+
+        $sistema->update([
+            'sisest' => !$sistema->sisest,
+        ]);
+
+        $estadoTexto = $sistema->sisest ? 'activado' : 'inactivado';
+
+        return redirect()
+            ->route('panel.index')
+            ->with('success', "Sistema '{$sistema->siscod}' {$estadoTexto} correctamente.");
     }
 }

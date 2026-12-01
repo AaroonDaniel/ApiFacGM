@@ -171,25 +171,23 @@ class SincronizarCatalogosSiat extends Command
     private function reemplazarCatalogo($resultado, string $modelClass, callable $mapper, string $nombre): void
     {
         if (!isset($resultado['success']) || !$resultado['success']) {
-            $this->warn("No se pudo sincronizar el catálogo de {$nombre}.");
+            $mensaje = $resultado['mensaje'] ?? 'sin detalle';
+            $this->warn("No se pudo sincronizar el catálogo de {$nombre} ({$mensaje}).");
             return;
         }
 
-        $registros = $resultado['data'] ?? $resultado['datos'] ?? [];
+        $registros = $resultado['items'] ?? $resultado['data'] ?? $resultado['datos'] ?? [];
 
         foreach ($registros as $item) {
             $data = $mapper($item);
-
-            // Obtenemos la primera llave del array mapeado (ej: 'unicod', 'leyactcod', 'tdicod', etc.)
             $primaryKey = array_key_first($data);
 
-            // Usamos updateOrCreate para actualizar si ya existe o crearlo si es nuevo
             $modelClass::updateOrCreate(
                 [$primaryKey => $data[$primaryKey]],
                 $data
             );
         }
 
-        $this->info("Catálogo de {$nombre} sincronizado exitosamente.");
+        $this->info('Catálogo de ' . $nombre . ' sincronizado exitosamente (' . count($registros) . ' registros).');
     }
 }

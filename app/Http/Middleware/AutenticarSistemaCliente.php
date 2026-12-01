@@ -27,11 +27,13 @@ class AutenticarSistemaCliente
                 'error' => 'Falta el header Authorization: Bearer <api_key>.',
             ], 401);
         }
-
-        $sistema = SistemaCliente::where('sisapikey', hash('sha256', $key))
-            ->where('sisest', true)
-            ->first();
-
+        $sistema = SistemaCliente::where('sisest', true)
+            ->where(function ($query) use ($key) {
+                $query->where('sisapikey', $key)
+                ->orWhere('sisapikey', hash('sha256', $key));
+            })
+            -> first();
+            
         if (!$sistema) {
             return response()->json([
                 'exito' => false,

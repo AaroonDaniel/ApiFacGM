@@ -1,34 +1,302 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="es">
-<head>
-<meta charset="UTF-8">
-<title>Probar API de Facturación</title>
-<style>
-    body { font-family: system-ui, sans-serif; max-width: 700px; margin: 40px auto; padding: 0 20px; }
-    textarea { width: 100%; height: 320px; font-family: monospace; font-size: 13px; }
-    button { padding: 10px 20px; font-size: 15px; cursor: pointer; margin-top: 10px; }
-    pre { background: #f4f4f4; padding: 15px; border-radius: 6px; white-space: pre-wrap; word-break: break-all; }
-    .ok { border-left: 5px solid #2e7d32; }
-    .fail { border-left: 5px solid #c62828; }
-    h1 { font-size: 20px; }
-</style>
-</head>
-<body>
+    <head>
+        <meta charset="UTF-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <title>Probar API de Facturación — ApiFacGM</title>
+        <style>
+            :root {
+                --bg: #f1f5f9;
+                --card: #ffffff;
+                --border: #e2e8f0;
+                --text: #0f172a;
+                --muted: #64748b;
+                --primary: #059669;
+                --primary-hover: #047857;
+                --secondary: #e2e8f0;
+                --secondary-hover: #cbd5e1;
+                --ok: #16a34a;
+                --ok-bg: #f0fdf4;
+                --fail: #dc2626;
+                --fail-bg: #fef2f2;
+            }
 
-<h1>Probar POST /api/facturas</h1>
-<p>Edita el JSON si quieres y dale clic a "Enviar factura". Esto hace el POST real por ti (el navegador solo, visitando un link, nunca puede hacer POST).</p>
+            * {
+                box-sizing: border-box;
+            }
 
-<label for="apikey"><strong>API key del sistema cliente</strong> (header Authorization: Bearer):</label><br>
-<input type="text" id="apikey" style="width:100%; font-family: monospace; padding:6px; margin: 6px 0 16px;" placeholder="pega aquí tu API key">
+            body {
+                margin: 0;
+                font-family:
+                    system-ui,
+                    -apple-system,
+                    BlinkMacSystemFont,
+                    "Segoe UI",
+                    Roboto,
+                    sans-serif;
+                background: var(--bg);
+                color: var(--text);
+                padding: 32px 16px;
+            }
 
-<textarea id="json">{
+            .container {
+                max-width: 820px;
+                margin: 0 auto;
+                background: var(--card);
+                border: 1px solid var(--border);
+                border-radius: 14px;
+                padding: 24px;
+                box-shadow: 0 2px 10px rgba(15, 23, 42, 0.05);
+            }
+
+            .header {
+                border-bottom: 1px solid var(--border);
+                padding-bottom: 14px;
+                margin-bottom: 20px;
+            }
+
+            .header-top {
+                display: flex;
+                justify-content: space-between;
+                align-items: center;
+                gap: 12px;
+                margin-bottom: 6px;
+            }
+
+            h1 {
+                margin: 0;
+                font-size: 20px;
+                font-weight: 700;
+            }
+
+            .subtitle {
+                margin: 0;
+                font-size: 13px;
+                color: var(--muted);
+            }
+
+            .btn-back {
+                display: inline-flex;
+                align-items: center;
+                gap: 6px;
+                background: var(--secondary);
+                color: var(--text);
+                text-decoration: none;
+                padding: 7px 13px;
+                border-radius: 8px;
+                font-size: 13px;
+                font-weight: 600;
+                white-space: nowrap;
+                transition: background 0.15s ease;
+            }
+
+            .btn-back:hover {
+                background: var(--secondary-hover);
+            }
+
+            .field {
+                margin-bottom: 18px;
+            }
+
+            label {
+                display: block;
+                font-size: 13px;
+                font-weight: 600;
+                margin-bottom: 6px;
+                color: #1e293b;
+            }
+
+            .hint {
+                display: block;
+                margin-top: 5px;
+                font-size: 12px;
+                color: var(--muted);
+            }
+
+            input[type="text"],
+            textarea {
+                width: 100%;
+                border: 1px solid #cbd5e1;
+                border-radius: 8px;
+                padding: 10px 12px;
+                font-size: 13px;
+                font-family:
+                    ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+                color: var(--text);
+                background: #fff;
+            }
+
+            input[type="text"]:focus,
+            textarea:focus {
+                outline: none;
+                border-color: var(--primary);
+                box-shadow: 0 0 0 3px rgba(5, 150, 105, 0.14);
+            }
+
+            textarea {
+                min-height: 300px;
+                resize: vertical;
+                line-height: 1.45;
+            }
+
+            .actions {
+                display: flex;
+                flex-wrap: wrap;
+                align-items: center;
+                gap: 10px;
+                margin-bottom: 22px;
+            }
+
+            button {
+                background: var(--primary);
+                color: #fff;
+                border: none;
+                border-radius: 8px;
+                padding: 10px 18px;
+                font-size: 14px;
+                font-weight: 600;
+                cursor: pointer;
+                transition: background 0.15s ease;
+            }
+
+            button:hover {
+                background: var(--primary-hover);
+            }
+
+            button.btn-secondary {
+                background: var(--secondary);
+                color: var(--text);
+                font-size: 13px;
+                padding: 9px 14px;
+            }
+
+            button.btn-secondary:hover {
+                background: var(--secondary-hover);
+            }
+
+            button:disabled {
+                opacity: 0.65;
+                cursor: not-allowed;
+            }
+
+            .status-text {
+                font-size: 12px;
+                color: var(--muted);
+            }
+
+            .response-box h2 {
+                margin: 0 0 10px;
+                font-size: 15px;
+                font-weight: 700;
+            }
+
+            .summary-card {
+                display: none;
+                border: 1px solid var(--border);
+                border-radius: 10px;
+                padding: 14px 16px;
+                margin-bottom: 12px;
+                font-size: 13px;
+            }
+
+            .summary-card.ok {
+                display: block;
+                background: var(--ok-bg);
+                border-color: #86efac;
+            }
+
+            .summary-card.fail {
+                display: block;
+                background: var(--fail-bg);
+                border-color: #fca5a5;
+            }
+
+            .summary-grid {
+                display: grid;
+                grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+                gap: 10px;
+                margin-top: 8px;
+            }
+
+            .summary-item span {
+                display: block;
+                font-size: 11px;
+                color: var(--muted);
+            }
+
+            .summary-item strong {
+                font-family:
+                    ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+                font-size: 12px;
+                word-break: break-all;
+            }
+
+            pre {
+                margin: 0;
+                background: #0f172a;
+                color: #e2e8f0;
+                padding: 16px;
+                border-radius: 10px;
+                font-size: 12px;
+                font-family:
+                    ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+                white-space: pre-wrap;
+                word-break: break-word;
+                border-left: 5px solid #64748b;
+            }
+
+            pre.ok {
+                border-left-color: var(--ok);
+            }
+
+            pre.fail {
+                border-left-color: var(--fail);
+            }
+        </style>
+    </head>
+    <body>
+        <div class="container">
+            <div class="header">
+                <div class="header-top">
+                    <h1>Probar emisión de factura · POST /api/facturas</h1>
+                    <a href="/panel" class="btn-back">&larr; Atrás</a>
+                </div>
+                <p class="subtitle">
+                    Edita el JSON si lo necesitas y haz clic en
+                    <strong>Enviar factura</strong> para ejecutar el POST real
+                    hacia la API.
+                </p>
+            </div>
+
+            <div class="field">
+                <label for="apikey"
+                    >API Key del sistema cliente (<code
+                        >Authorization: Bearer</code
+                    >)</label
+                >
+                <input
+                    type="text"
+                    id="apikey"
+                    placeholder="Pega aquí tu API Key"
+                    autocomplete="off"
+                />
+                <span class="hint"
+                    >Se guarda automáticamente en el navegador para próximas
+                    pruebas.</span
+                >
+            </div>
+
+            <div class="field">
+                <label for="json">Cuerpo de la solicitud (JSON)</label>
+                <textarea id="json" spellcheck="false">
+{
   "emisor_nit": "3327479013",
   "referencia_externa": "orden_prueba_navegador",
   "metodo_pago": 1,
   "cliente": {
     "nombre_razon_social": "Cliente de Prueba",
-    "tipo_documento": 1,
-    "numero_documento": "999"
+    "tipo_documento": 2,
+    "numero_documento": "99912"
   },
   "detalle": [
     {
@@ -37,58 +305,220 @@
       "codigo_producto": "P001",
       "descripcion": "Servicio de consultoria TI",
       "cantidad": 1,
-      "unidad_medida": 57,
+      "unidad_medida": 100,
       "precio_unitario": 100.00
     }
   ]
-}</textarea>
+}</textarea
+                >
+            </div>
 
-<br>
-<button onclick="enviar()">Enviar factura</button>
+            <div class="actions">
+                <button type="button" id="btnEnviar" onclick="enviar()">
+                    Enviar factura
+                </button>
+                <button
+                    type="button"
+                    id="btnCancelar"
+                    class="btn-secondary"
+                    onclick="cancelarEnvio()"
+                    disabled
+                >
+                    Cancelar
+                </button>
+                <button
+                    type="button"
+                    class="btn-secondary"
+                    onclick="nuevaReferencia()"
+                >
+                    Nueva referencia_externa
+                </button>
+                <span id="estadoEnvio" class="status-text"
+                    >Listo para enviar</span
+                >
+            </div>
 
-<h2>Respuesta:</h2>
-<pre id="resultado">(todavía no has enviado nada)</pre>
+            <div class="response-box">
+                <h2>Respuesta de la API</h2>
+                <div id="resumen" class="summary-card"></div>
+                <pre id="resultado">(todavía no has enviado nada)</pre>
+            </div>
+        </div>
 
-<script>
-const apiKeyInput = document.getElementById('apikey');
-apiKeyInput.value = localStorage.getItem('test_factura_apikey') || '';
-apiKeyInput.addEventListener('input', () => {
-    localStorage.setItem('test_factura_apikey', apiKeyInput.value);
-});
+        <script>
+            const STORAGE_KEY = "test_factura_apikey";
+            const apiKeyInput = document.getElementById("apikey");
+            const jsonInput = document.getElementById("json");
+            const btnEnviar = document.getElementById("btnEnviar");
+            const btnCancelar = document.getElementById("btnCancelar");
+            const estadoEnvio = document.getElementById("estadoEnvio");
+            const resumen = document.getElementById("resumen");
+            const resultado = document.getElementById("resultado");
 
-async function enviar() {
-    const resultado = document.getElementById('resultado');
-    resultado.className = '';
-    resultado.textContent = 'Enviando...';
+            let activeController = null;
+            let timerInterval = null;
 
-    let body;
-    try {
-        body = JSON.parse(document.getElementById('json').value);
-    } catch (e) {
-        resultado.textContent = 'El JSON tiene un error de sintaxis: ' + e.message;
-        resultado.className = 'fail';
-        return;
-    }
+            apiKeyInput.value = localStorage.getItem(STORAGE_KEY) || "";
+            apiKeyInput.addEventListener("input", () => {
+                localStorage.setItem(STORAGE_KEY, apiKeyInput.value);
+            });
 
-    try {
-        const resp = await fetch('/api/facturas', {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'Accept': 'application/json',
-                'Authorization': 'Bearer ' + apiKeyInput.value.trim(),
-            },
-            body: JSON.stringify(body),
-        });
-        const data = await resp.json();
-        resultado.textContent = 'HTTP ' + resp.status + '\n\n' + JSON.stringify(data, null, 2);
-        resultado.className = resp.ok ? 'ok' : 'fail';
-    } catch (e) {
-        resultado.textContent = 'Error de red: ' + e.message;
-        resultado.className = 'fail';
-    }
-}
-</script>
+            function nuevaReferencia() {
+                try {
+                    const parsed = JSON.parse(jsonInput.value);
+                    parsed.referencia_externa = "orden_" + Date.now();
+                    jsonInput.value = JSON.stringify(parsed, null, 2);
+                    estadoEnvio.textContent =
+                        "referencia_externa actualizada: " +
+                        parsed.referencia_externa;
+                } catch (e) {
+                    estadoEnvio.textContent =
+                        "Corrige la sintaxis del JSON antes de generar referencia";
+                }
+            }
 
-</body>
+            function cancelarEnvio() {
+                if (activeController) {
+                    activeController.abort();
+                }
+            }
+
+            function renderResumen(status, data, duracion) {
+                resumen.className = "summary-card";
+                resumen.innerHTML = "";
+
+                if (data && data.exito && data.factura) {
+                    resumen.classList.add("ok");
+                    const qrUrl = data.representacion_grafica?.qr_url || "";
+                    resumen.innerHTML = `
+            <strong>Factura emitida y aceptada (HTTP ${status} · ${duracion}s)</strong>
+            <div class="summary-grid">
+                <div class="summary-item"><span>Número de factura</span><strong>#${data.factura.numero}</strong></div>
+                <div class="summary-item"><span>Estado SIAT</span><strong>${data.factura.siat_estado} (${data.factura.estado})</strong></div>
+                <div class="summary-item"><span>Código de recepción</span><strong>${data.factura.codigo_recepcion || "-"}</strong></div>
+                <div class="summary-item"><span>CUF</span><strong>${data.factura.cuf || "-"}</strong></div>
+            </div>
+            ${qrUrl ? `<div style="margin-top:8px;"><a href="${qrUrl}" target="_blank" rel="noopener noreferrer">Abrir consulta QR en SIAT</a></div>` : ""}
+        `;
+                } else if (data && data.error) {
+                    resumen.classList.add("fail");
+                    resumen.innerHTML = `<strong>Error en la emisión (HTTP ${status} · ${duracion}s)</strong><div style="margin-top:4px;">${data.error}</div>`;
+                } else if (status) {
+                    resumen.classList.add(
+                        status >= 200 && status < 300 ? "ok" : "fail",
+                    );
+                    resumen.innerHTML = `<strong>Respuesta recibida (HTTP ${status} · ${duracion}s)</strong>`;
+                }
+            }
+
+            async function enviar() {
+                const token = apiKeyInput.value.trim();
+                resultado.className = "";
+                resumen.className = "summary-card";
+                resumen.innerHTML = "";
+
+                if (!token) {
+                    resultado.textContent =
+                        "Debes ingresar una API Key antes de enviar la factura.";
+                    resultado.className = "fail";
+                    estadoEnvio.textContent = "Falta API Key";
+                    apiKeyInput.focus();
+                    return;
+                }
+
+                let body;
+                try {
+                    body = JSON.parse(jsonInput.value);
+                } catch (e) {
+                    resultado.textContent =
+                        "El JSON tiene un error de sintaxis:\n" + e.message;
+                    resultado.className = "fail";
+                    estadoEnvio.textContent = "JSON inválido";
+                    return;
+                }
+
+                if (activeController) {
+                    activeController.abort();
+                }
+                activeController = new AbortController();
+
+                const timeoutMs = 15000;
+                const timeoutId = setTimeout(
+                    () => activeController.abort(),
+                    timeoutMs,
+                );
+                const inicio = performance.now();
+
+                btnEnviar.disabled = true;
+                btnCancelar.disabled = false;
+
+                clearInterval(timerInterval);
+                timerInterval = setInterval(() => {
+                    const seg = ((performance.now() - inicio) / 1000).toFixed(
+                        1,
+                    );
+                    estadoEnvio.textContent = `Enviando POST a /api/facturas... (${seg}s)`;
+                }, 100);
+
+                resultado.textContent =
+                    "Esperando respuesta del servidor y del SIAT...";
+
+                try {
+                    const resp = await fetch("/api/facturas", {
+                        method: "POST",
+                        headers: {
+                            "Content-Type": "application/json",
+                            Accept: "application/json",
+                            Authorization: "Bearer " + token,
+                        },
+                        body: JSON.stringify(body),
+                        signal: activeController.signal,
+                    });
+
+                    const duracion = (
+                        (performance.now() - inicio) /
+                        1000
+                    ).toFixed(2);
+                    const rawText = await resp.text();
+                    let parsedData = null;
+                    let formattedData;
+
+                    try {
+                        parsedData = JSON.parse(rawText);
+                        formattedData = JSON.stringify(parsedData, null, 2);
+                    } catch {
+                        formattedData = rawText || "(sin cuerpo en respuesta)";
+                    }
+
+                    renderResumen(resp.status, parsedData, duracion);
+                    resultado.textContent = `HTTP ${resp.status} ${resp.statusText} (${duracion}s)\n\n${formattedData}`;
+                    resultado.className = resp.ok ? "ok" : "fail";
+                    estadoEnvio.textContent = `Completado en ${duracion}s (HTTP ${resp.status})`;
+                } catch (e) {
+                    const duracion = (
+                        (performance.now() - inicio) /
+                        1000
+                    ).toFixed(2);
+                    if (e.name === "AbortError") {
+                        resumen.className = "summary-card fail";
+                        resumen.innerHTML = `<strong>Tiempo de espera agotado o cancelado (${duracion}s)</strong><div style="margin-top:4px;">El servidor o el servicio SOAP del SIAT no respondió dentro del límite de 15s.</div>`;
+                        resultado.textContent = `Petición cancelada o agotó el tiempo de espera (${duracion}s).`;
+                        estadoEnvio.textContent = `Cancelado / Timeout (${duracion}s)`;
+                    } else {
+                        resumen.className = "summary-card fail";
+                        resumen.innerHTML = `<strong>Error de conexión (${duracion}s)</strong><div style="margin-top:4px;">${e.message}</div>`;
+                        resultado.textContent = "Error de red:\n" + e.message;
+                        estadoEnvio.textContent = `Error de conexión (${duracion}s)`;
+                    }
+                    resultado.className = "fail";
+                } finally {
+                    clearTimeout(timeoutId);
+                    clearInterval(timerInterval);
+                    activeController = null;
+                    btnEnviar.disabled = false;
+                    btnCancelar.disabled = true;
+                }
+            }
+        </script>
+    </body>
 </html>

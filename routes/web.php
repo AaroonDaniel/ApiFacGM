@@ -14,10 +14,10 @@ Route::prefix('panel')->name('panel.')->group(function () {
     Route::post('/siat/cuis', [PanelConfiguracionController::class, 'gestionarCuis'])->name('siat.cuis');
     Route::post('/siat/cufd', [PanelConfiguracionController::class, 'generarCufd'])->name('siat.cufd');
     Route::post('/siat/catalogos', [PanelConfiguracionController::class, 'sincronizarCatalogos'])->name('siat.catalogos');
-
     Route::post('/sistemas/{sistema}/regenerar-key', [PanelConfiguracionController::class, 'regenerarApiKey'])->name('sistemas.regenerar-key');
     Route::put('/sistemas/{sistema}', [PanelConfiguracionController::class, 'updateSistema'])->name('sistemas.update');
     Route::delete('/sistemas/{sistema}', [PanelConfiguracionController::class, 'destroySistema'])->name('sistemas.destroy');
+    Route::patch('/sistemas/{sistema}/toggle-estado', [PanelConfiguracionController::class, 'toggleEstadoSistema'])->name('sistemas.toggle-estado');
 });
 
 // Herramienta de prueba manual del endpoint de facturas.
