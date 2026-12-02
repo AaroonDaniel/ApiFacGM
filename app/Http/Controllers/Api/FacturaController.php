@@ -339,4 +339,110 @@ class FacturaController extends Controller
             'leyendas' => $factura->leyendas(),
         ];
     }
+
+    /**
+     * POST /api/facturas/lote — emitir varias facturas en una sola petición.
+     */
+    public function lote(Request $request): JsonResponse
+    {
+        $datos = $request->validate([
+            'facturas'                                   => 'required|array|min:1|max:50',
+            'facturas.*.emisor_nit'                      => 'required|string',
+            'facturas.*.punto_venta.sucursal'            => 'nullable|integer|min:0',
+            'facturas.*.punto_venta.punto_venta'         => 'nullable|integer|min:0',
+            'facturas.*.referencia_externa'              => 'nullable|string|max:100',
+            'facturas.*.metodo_pago'                     => 'required|integer',
+            'facturas.*.descuento_adicional'             => 'nullable|numeric|min:0',
+            'facturas.*.moneda.codigo'                   => 'nullable|integer',
+            'facturas.*.moneda.tipo_cambio'              => 'nullable|numeric|gt:0',
+            'facturas.*.monto_gift_card'                 => 'nullable|numeric|min:0',
+            'facturas.*.cliente'                         => 'required|array',
+            'facturas.*.cliente.nombre_razon_social'     => 'required|string|max:255',
+            'facturas.*.cliente.tipo_documento'          => 'required|integer',
+            'facturas.*.cliente.numero_documento'        => 'required|string|max:30',
+            'facturas.*.cliente.complemento'             => 'nullable|string|max:5',
+            'facturas.*.cliente.email'                   => 'nullable|email|max:255',
+            'facturas.*.detalle'                         => 'required|array|min:1',
+            'facturas.*.detalle.*.actividad_economica'   => 'required|string',
+            'facturas.*.detalle.*.codigo_producto_sin'   => 'required|string',
+            'facturas.*.detalle.*.codigo_producto'       => 'required|string',
+            'facturas.*.detalle.*.descripcion'           => 'required|string|max:255',
+            'facturas.*.detalle.*.cantidad'              => 'required|numeric|min:0',
+            'facturas.*.detalle.*.unidad_medida'         => 'required|integer',
+            'facturas.*.detalle.*.precio_unitario'       => 'required|numeric|min:0',
+            'facturas.*.detalle.*.descuento'             => 'nullable|numeric|min:0',
+        ]);
+
+        $sistemaOrigen = $request->attributes->get('sistemaCliente')->siscod;
+        $resultados    = [];
+        $aceptadas     = 0;
+        $offline       = 0;
+        $rechazadas    = 0;
+        $errores       = 0;
+
+        foreach ($datos['facturas'] as $indice => $item) {
+            $resuelto = $this->resolverEmisorYPuntoVenta($request, $item['emisor_nit'], $item['punto_venta'] ?? null);
+            if ($resuelto instanceof JsonResponse) {
+                $errores++;
+                $dataError    = $resuelto->getData(true);
+                $resultados[] = [
+                    'indice'             => $indice,
+                    'referencia_externa' => $item['referencia_externa'] ?? null,
+                    'exito'              => false,
+                    'error'              => $dataError['error'] ?? 'No se pudo resolver el emisor o punto de venta.',
+                ];
+                continue;
+            }
+            [$emisor, $pv] = $resuelto;
+
+            try {
+                $factura = $this->emisionService->emitir($emisor, $pv, [
+                    'cliente'             => $item['cliente'],
+                    'detalle'             => $item['detalle'],
+                    'metodo_pago'         => $item['metodo_pago'],
+                    'descuento_adicional' => $item['descuento_adicional'] ?? 0,
+                    'moneda'              => $item['moneda'] ?? [],
+                    'monto_gift_card'     => $item['monto_gift_card'] ?? 0,
+                    'referencia_externa'  => $item['referencia_externa'] ?? null,
+                    'email'               => $item['cliente']['email'] ?? null,
+                    'sistema_origen'      => $sistemaOrigen,
+                ]);
+
+                match ($factura->facsiatest) {
+                    Factura::SIAT_ACEPTADA  => $aceptadas++,
+                    Factura::SIAT_OFFLINE   => $offline++,
+                    Factura::SIAT_RECHAZADA => $rechazadas++,
+                    default                 => $errores++,
+                };
+
+                $resultados[] = array_merge([
+                    'indice'             => $indice,
+                    'referencia_externa' => $item['referencia_externa'] ?? null,
+                ], $this->payload($factura));
+            } catch (Throwable $e) {
+                $errores++;
+                $resultados[] = [
+                    'indice'             => $indice,
+                    'referencia_externa' => $item['referencia_externa'] ?? null,
+                    'exito'              => false,
+                    'error'              => 'Error al emitir la factura: ' . $e->getMessage(),
+                ];
+            }
+        }
+
+        $total = count($datos['facturas']);
+        $codigoHttp = ($aceptadas + $offline) > 0 ? 200 : 422;
+
+        return response()->json([
+            'exito'   => ($aceptadas + $offline) > 0,
+            'resumen' => [
+                'total'      => $total,
+                'aceptadas'  => $aceptadas,
+                'offline'    => $offline,
+                'rechazadas' => $rechazadas,
+                'errores'    => $errores,
+            ],
+            'resultados' => $resultados,
+        ], $codigoHttp);
+    }
 }

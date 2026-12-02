@@ -11,6 +11,9 @@ use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Validation\Rule;
+use App\Jobs\ReconciliarContingenciaJob;
+use App\Models\Emisor;
+use App\Models\PaqueteCafc;
 use Throwable;
 
 class EventoSignificativoController extends Controller
@@ -19,8 +22,7 @@ class EventoSignificativoController extends Controller
 
     public function __construct(
         private ContingenciaService $contingenciaService,
-    ) {
-    }
+    ) {}
 
     /**
      * POST /api/eventos-significativos — reporta manualmente una
@@ -110,5 +112,110 @@ class EventoSignificativoController extends Controller
             'codigo_recepcion' => $evento->evecodrec,
             'registrado_ante_siat' => $evento->evecodrec !== null,
         ];
+    }
+
+    public function reconciliar(Request $request, EventosSignificativo $evento): JsonResponse
+    {
+        $emisor = Emisor::findOrFail($evento->emiid);
+        $resuelto = $this->resolverEmisorYPuntoVenta($request, $emisor->eminit, [
+            'sucursal'    => $evento->evesuc,
+            'punto_venta' => $evento->evepdv,
+        ]);
+        if ($resuelto instanceof JsonResponse) {
+            return $resuelto;
+        }
+
+        if ($request->boolean('en_cola', false)) {
+            ReconciliarContingenciaJob::dispatch($evento->eveid);
+
+            return response()->json([
+                'exito'   => true,
+                'mensaje' => "Reconciliación del evento #{$evento->eveid} encolada.",
+                'evento'  => $this->payload($evento),
+            ], 202);
+        }
+
+        try {
+            $avanzo = $this->contingenciaService->reconciliar($evento, $emisor);
+        } catch (Throwable $e) {
+            return response()->json(['exito' => false, 'error' => $e->getMessage()], 422);
+        }
+
+        return response()->json([
+            'exito'  => $avanzo,
+            'evento' => $this->payload($evento->refresh()),
+        ], $avanzo ? 200 : 422);
+    }
+
+    public function validar(Request $request, EventosSignificativo $evento): JsonResponse
+    {
+        $emisor = Emisor::findOrFail($evento->emiid);
+        $resuelto = $this->resolverEmisorYPuntoVenta($request, $emisor->eminit, [
+            'sucursal'    => $evento->evesuc,
+            'punto_venta' => $evento->evepdv,
+        ]);
+        if ($resuelto instanceof JsonResponse) {
+            return $resuelto;
+        }
+
+        try {
+            $estado = $this->contingenciaService->validar($evento, $emisor);
+        } catch (Throwable $e) {
+            return response()->json(['exito' => false, 'error' => $e->getMessage()], 422);
+        }
+
+        return response()->json([
+            'exito'  => true,
+            'estado' => $estado,
+            'evento' => $this->payload($evento->refresh()),
+        ], 200);
+    }
+
+    public function enviarPaqueteCafc(Request $request, EventosSignificativo $evento): JsonResponse
+    {
+        $emisor = Emisor::findOrFail($evento->emiid);
+        $resuelto = $this->resolverEmisorYPuntoVenta($request, $emisor->eminit, [
+            'sucursal'    => $evento->evesuc,
+            'punto_venta' => $evento->evepdv,
+        ]);
+        if ($resuelto instanceof JsonResponse) {
+            return $resuelto;
+        }
+
+        try {
+            $enviado = $this->contingenciaService->enviarPaqueteCafc($evento, $emisor);
+        } catch (Throwable $e) {
+            return response()->json(['exito' => false, 'error' => $e->getMessage()], 422);
+        }
+
+        return response()->json([
+            'exito'  => $enviado,
+            'evento' => $this->payload($evento->refresh()),
+        ], $enviado ? 200 : 422);
+    }
+
+    public function validarPaqueteCafc(Request $request, PaqueteCafc $paqueteCafc): JsonResponse
+    {
+        $evento = $paqueteCafc->evento;
+        $emisor = Emisor::findOrFail($evento->emiid);
+        $resuelto = $this->resolverEmisorYPuntoVenta($request, $emisor->eminit, [
+            'sucursal'    => $evento->evesuc,
+            'punto_venta' => $evento->evepdv,
+        ]);
+        if ($resuelto instanceof JsonResponse) {
+            return $resuelto;
+        }
+
+        try {
+            $estado = $this->contingenciaService->validarCafc($paqueteCafc, $emisor);
+        } catch (Throwable $e) {
+            return response()->json(['exito' => false, 'error' => $e->getMessage()], 422);
+        }
+
+        return response()->json([
+            'exito'        => true,
+            'estado'       => $estado,
+            'paquete_cafc' => $paqueteCafc->refresh(),
+        ], 200);
     }
 }
