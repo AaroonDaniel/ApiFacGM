@@ -1,31 +1,31 @@
 <?php
 
 use Illuminate\Support\Facades\Route;
-use App\Http\Controllers\Api\EventoSignificativoController;
-use App\Http\Controllers\Api\FacturaController;
-use App\Jobs\SincronizarCatalogosSiatJob;
+use App\Http\Controllers\PanelConfiguracionController;
+use App\Http\Controllers\RepresentacionGraficaController;
 
-Route::middleware(['throttle:60,1', 'sistema.auth', 'throttle:sistema'])->group(function () {
-    Route::post('/facturas', [FacturaController::class, 'store']);
-    Route::post('/facturas/lote', [FacturaController::class, 'lote']);
-    Route::post('/facturas/cafc', [FacturaController::class, 'cafc']);
-    Route::get('/facturas/{factura}', [FacturaController::class, 'show']);
-    Route::get('/facturas/{factura}/estado-siat', [FacturaController::class, 'verificarEstado']);
-    Route::post('/facturas/{factura}/anular', [FacturaController::class, 'anular']);
-    Route::post('/facturas/{factura}/revertir-anulacion', [FacturaController::class, 'revertirAnulacion']);
-
-    Route::post('/eventos-significativos', [EventoSignificativoController::class, 'store']);
-    Route::post('/eventos-significativos/{evento}/reconciliar', [EventoSignificativoController::class, 'reconciliar']);
-    Route::post('/eventos-significativos/{evento}/validar', [EventoSignificativoController::class, 'validar']);
-    Route::post('/eventos-significativos/{evento}/paquete-cafc', [EventoSignificativoController::class, 'enviarPaqueteCafc']);
-    Route::post('/paquetes-cafc/{paqueteCafc}/validar', [EventoSignificativoController::class, 'validarPaqueteCafc']);
-
-    Route::post('/catalogos/sincronizar', function () {
-        SincronizarCatalogosSiatJob::dispatch();
-
-        return response()->json([
-            'exito'   => true,
-            'mensaje' => 'Sincronización de catálogos SIAT encolada correctamente.',
-        ], 202);
-    });
+Route::prefix('panel')->name('panel.')->group(function () {
+    Route::get('/', [PanelConfiguracionController::class, 'index'])->name('index');
+    Route::post('/sistemas', [PanelConfiguracionController::class, 'storeSistema'])->name('sistemas.store');
+    Route::post('/emisores', [PanelConfiguracionController::class, 'storeEmisor'])->name('emisores.store');
+    Route::post('/puntos-venta', [PanelConfiguracionController::class, 'storePuntoVenta'])->name('puntos-venta.store');
+    Route::post('/emisores/{emisor}/vincular', [PanelConfiguracionController::class, 'vincularSistema'])->name('emisores.vincular');
+    Route::post('/siat/cuis', [PanelConfiguracionController::class, 'gestionarCuis'])->name('siat.cuis');
+    Route::post('/siat/cufd', [PanelConfiguracionController::class, 'generarCufd'])->name('siat.cufd');
+    Route::post('/siat/catalogos', [PanelConfiguracionController::class, 'sincronizarCatalogos'])->name('siat.catalogos');
+    Route::post('/sistemas/{sistema}/regenerar-key', [PanelConfiguracionController::class, 'regenerarApiKey'])->name('sistemas.regenerar-key');
+    Route::put('/sistemas/{sistema}', [PanelConfiguracionController::class, 'updateSistema'])->name('sistemas.update');
+    Route::delete('/sistemas/{sistema}', [PanelConfiguracionController::class, 'destroySistema'])->name('sistemas.destroy');
+    Route::patch('/sistemas/{sistema}/toggle-estado', [PanelConfiguracionController::class, 'toggleEstadoSistema'])->name('sistemas.toggle-estado');
 });
+
+Route::get('/test-factura.html', function () {
+    abort_unless(app()->environment('local'), 404);
+
+    return response()
+        ->file(resource_path('dev/test-factura.html'), ['Content-Type' => 'text/html; charset=UTF-8']);
+});
+
+Route::get('/factura/ver/{cuf}', [RepresentacionGraficaController::class, 'show'])
+    ->middleware('throttle:30,1')
+    ->name('factura.ver');

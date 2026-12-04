@@ -607,7 +607,7 @@ class SiatService
      * Consulta ante el SIAT el estado oficial de una factura ya emitida
      * (operación 'verificacionEstadoFactura', confirmada en el WSDL real de
      * ServicioFacturacionCompraVenta — ver storage/app/siat/wsdl). El
-     * nombre del nodo de petición ('SolicitudServicioEstadoFactura') sigue
+     * nombre del nodo de petición ('SolicitudServicioVerificacionEstadoFactura') sigue
      * el mismo patrón mecánico Solicitud+Servicio+NombreOperación que el
      * resto de operaciones de este servicio (recepcionFactura →
      * SolicitudServicioRecepcionFactura, anulacionFactura →
@@ -618,10 +618,19 @@ class SiatService
      *
      * status: 'valida' | 'anulada' | 'no_existe' | 'error'
      */
-    public function verificarEstadoFactura(string $cuis, string $cufd, string $cuf, ?int $facturaId = null): array
-    {
-        $params = ['SolicitudServicioEstadoFactura' => array_merge($this->getBaseParameters(), [
-            'codigoDocumentoSector' => 1,
+    public function verificarEstadoFactura(
+        string $cuis,
+        string $cufd,
+        string $cuf,
+        ?int $facturaId = null,
+        int $codigoDocumentoSector = 1,
+        int $codigoEmision = 1,
+        int $tipoFacturaDocumento = 1,
+    ): array {
+        $params = ['SolicitudServicioVerificacionEstadoFactura' => array_merge($this->getBaseParameters(), [
+            'codigoDocumentoSector' => $codigoDocumentoSector,
+            'codigoEmision'         => $codigoEmision,
+            'tipoFacturaDocumento'  => $tipoFacturaDocumento,
             'cuis'                  => $cuis,
             'cufd'                  => $cufd,
             'cuf'                   => $cuf,
