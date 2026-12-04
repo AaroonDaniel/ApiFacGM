@@ -81,4 +81,21 @@ return [
     */
     'admin_email' => env('SIAT_ADMIN_EMAIL'),
 
+    /*
+    |--------------------------------------------------------------------------
+    | Servicio SOAP de facturación por código de documento sector
+    |--------------------------------------------------------------------------
+    |
+    | Si un sector no aparece aquí (ej. 16 = Hoteles), SiatService resuelve
+    | automáticamente ServicioFacturacionElectronica (modalidad 1) o
+    | ServicioFacturacionComputarizada (modalidad 2).
+    |
+    */
+    'servicios_por_sector' => [
+        1  => 'ServicioFacturacionCompraVenta',
+        13 => 'ServicioFacturacionServicioBasico',
+        15 => 'ServicioFacturacionEntidadFinanciera',
+        22 => 'ServicioFacturacionTelecomunicaciones',
+    ],
+
 ];

@@ -21,6 +21,17 @@ class Factura extends Model
     public const SIAT_ERROR = 'error';
     public const SIAT_EMPAQUETADA = 'empaquetada'; // offline, paquete ya enviado, esperando validación
 
+    public const SECTOR_COMPRA_VENTA = 1;
+    public const SECTOR_HOTELES      = 16;
+
+    public const EMISION_ONLINE  = 1;
+    public const EMISION_OFFLINE = 2;
+    public const EMISION_MASIVA  = 3;
+
+    public const TIPO_CON_CREDITO_FISCAL = 1;
+    public const TIPO_SIN_CREDITO_FISCAL = 2;
+    public const TIPO_DOCUMENTO_AJUSTE   = 3;
+
     protected $fillable = [
         'emiid',
         'facsuc',
@@ -33,6 +44,9 @@ class Factura extends Model
         'facleyenda',
         'facnumeroarchivo',
         'facpaquetecafcid',
+        'facdocsec',
+        'facemision',
+        'factipfac',
         'facfch',
         'fachora',
         'facnomrazon',
@@ -56,24 +70,27 @@ class Factura extends Model
         'faceveid',
         'facxmlpath',
         'facmotanul',
-        'facfchanul'
+        'facfchanul',
     ];
 
     protected $casts = [
-        'facsuc'      => 'integer',
-        'facpdv'      => 'integer',
-        'facfch'      => 'date',
-        'fachora'     => 'datetime',
-        'facfchanul'  => 'datetime',
-        'facmonto'    => 'decimal:2',
-        'facmontoiva' => 'decimal:2',
-        'facdesc'     => 'decimal:2',
-        'faccodmon'       => 'integer',
-        'factipocambio'   => 'decimal:5',
+        'facsuc'           => 'integer',
+        'facpdv'           => 'integer',
+        'facdocsec'        => 'integer',
+        'facemision'       => 'integer',
+        'factipfac'        => 'integer',
+        'facfch'           => 'date',
+        'fachora'          => 'datetime',
+        'facfchanul'       => 'datetime',
+        'facmonto'         => 'decimal:2',
+        'facmontoiva'      => 'decimal:2',
+        'facdesc'          => 'decimal:2',
+        'faccodmon'        => 'integer',
+        'factipocambio'    => 'decimal:5',
         'facmontogiftcard' => 'decimal:2',
-        'factipodoc'  => 'integer',
-        'facmetpag'   => 'integer',
-        'facmotanul'  => 'integer',
+        'factipodoc'       => 'integer',
+        'facmetpag'        => 'integer',
+        'facmotanul'       => 'integer',
     ];
 
     public function emisor(): BelongsTo
@@ -88,7 +105,7 @@ class Factura extends Model
 
     public function evento(): BelongsTo
     {
-        return $this->belongsTo(EventosSignificativo::class, 'faceveid', 'eveid'); // era 'eveid','eveid'
+        return $this->belongsTo(EventosSignificativo::class, 'faceveid', 'eveid');
     }
 
     public function paqueteCafc(): BelongsTo

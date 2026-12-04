@@ -51,7 +51,16 @@ class AnulacionService
             throw new Exception('No se pudo obtener CUIS/CUFD vigente para anular la factura.');
         }
 
-        $resp = $siat->anularFactura($cuis, $cufd->scovalor, $factura->faccuf, $codigoMotivo, $factura->facid);
+        $resp = $siat->anularFactura(
+            $cuis,
+            $cufd->scovalor,
+            $factura->faccuf,
+            $codigoMotivo,
+            $factura->facid,
+            (int) ($factura->facdocsec ?? Factura::SECTOR_COMPRA_VENTA),
+            (int) ($factura->facemision ?? Factura::EMISION_ONLINE),
+            (int) ($factura->factipfac ?? Factura::TIPO_CON_CREDITO_FISCAL),
+        );
 
         if (($resp['status'] ?? null) !== 'accepted') {
             throw new Exception('El SIAT rechazó la anulación: ' . ($resp['mensaje'] ?? 'sin detalle'));
@@ -101,7 +110,15 @@ class AnulacionService
             throw new Exception('No se pudo obtener CUIS/CUFD vigente para revertir la anulación.');
         }
 
-        $resp = $siat->reversionAnulacionFactura($cuis, $cufd->scovalor, $factura->faccuf, $factura->facid);
+        $resp = $siat->reversionAnulacionFactura(
+            $cuis,
+            $cufd->scovalor,
+            $factura->faccuf,
+            $factura->facid,
+            (int) ($factura->facdocsec ?? Factura::SECTOR_COMPRA_VENTA),
+            (int) ($factura->facemision ?? Factura::EMISION_ONLINE),
+            (int) ($factura->factipfac ?? Factura::TIPO_CON_CREDITO_FISCAL),
+        );
 
         if (($resp['status'] ?? null) !== 'accepted') {
             throw new Exception('El SIAT rechazó la reversión de anulación: ' . ($resp['mensaje'] ?? 'sin detalle'));

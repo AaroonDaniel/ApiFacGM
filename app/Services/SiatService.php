@@ -94,8 +94,10 @@ class SiatService
                 if (file_exists($wsdlFile)) {
                     Log::warning("WSDL no descargable ({$httpCode} {$curlErr}); usando caché previa.");
                 } else {
-                    throw new SoapFault('HTTP',
-                        "No se pudo descargar el WSDL de {$url}. HTTP {$httpCode}. cURL: {$curlErr}.");
+                    throw new SoapFault(
+                        'HTTP',
+                        "No se pudo descargar el WSDL de {$url}. HTTP {$httpCode}. cURL: {$curlErr}."
+                    );
                 }
             } else {
                 file_put_contents($wsdlFile, $body);
@@ -151,16 +153,26 @@ class SiatService
         $msg = strtolower($fault->getMessage());
         $signals = [
             // Fallos de red local (nuestra conectividad).
-            'could not connect', 'timed out', 'timeout', 'failed to load external entity',
-            'connection refused', 'name or service not known', 'could not resolve host',
-            'temporary failure in name resolution', 'ssl', 'could not fetch http headers',
+            'could not connect',
+            'timed out',
+            'timeout',
+            'failed to load external entity',
+            'connection refused',
+            'name or service not known',
+            'could not resolve host',
+            'temporary failure in name resolution',
+            'ssl',
+            'could not fetch http headers',
             'no se pudo descargar el wsdl',
             // Caída del lado del SIAT (5xx en la respuesta HTTP del propio SIN).
             // OJO: 401/403 NO se incluyen a propósito — son rechazos de
             // autenticación/autorización (credenciales, límites, etc.), no
             // evidencia de que el SIAT esté caído; tratarlos como offline
             // generaría eventos de contingencia falsos.
-            'http 500', 'http 502', 'http 503', 'http 504',
+            'http 500',
+            'http 502',
+            'http 503',
+            'http 504',
         ];
 
         foreach ($signals as $s) {
@@ -229,8 +241,12 @@ class SiatService
         } catch (SoapFault $fault) {
             Log::error('SIAT verifyCommunication: ' . $fault->getMessage());
             $offline = $this->isNetworkFailure($fault);
-            $this->registrarTransaccion('verificarComunicacion', [], $fault->getMessage(),
-                $offline ? SiatTransaccion::ESTADO_OFFLINE : SiatTransaccion::ESTADO_RECHAZO);
+            $this->registrarTransaccion(
+                'verificarComunicacion',
+                [],
+                $fault->getMessage(),
+                $offline ? SiatTransaccion::ESTADO_OFFLINE : SiatTransaccion::ESTADO_RECHAZO
+            );
             return ['success' => false, 'message' => $fault->getMessage(), 'offline' => $offline];
         }
     }
@@ -260,15 +276,26 @@ class SiatService
                 return ['success' => true, 'codigo' => $response->RespuestaCuis->codigo];
             }
             $this->registrarTransaccion('cuis', $params, $response, SiatTransaccion::ESTADO_RECHAZO);
-            return ['success' => false, 'error' => 'Rechazado por SIAT',
-                'detalles' => $response->RespuestaCuis->mensajesList ?? 'Error desconocido'];
+            return [
+                'success' => false,
+                'error' => 'Rechazado por SIAT',
+                'detalles' => $response->RespuestaCuis->mensajesList ?? 'Error desconocido'
+            ];
         } catch (SoapFault $fault) {
             Log::error('SIAT getCuis: ' . $fault->getMessage());
             $offline = $this->isNetworkFailure($fault);
-            $this->registrarTransaccion('cuis', $params, $fault->getMessage(),
-                $offline ? SiatTransaccion::ESTADO_OFFLINE : SiatTransaccion::ESTADO_RECHAZO);
-            return ['success' => false, 'error' => 'Fallo de conexión SOAP',
-                'mensaje' => $fault->getMessage(), 'offline' => $offline];
+            $this->registrarTransaccion(
+                'cuis',
+                $params,
+                $fault->getMessage(),
+                $offline ? SiatTransaccion::ESTADO_OFFLINE : SiatTransaccion::ESTADO_RECHAZO
+            );
+            return [
+                'success' => false,
+                'error' => 'Fallo de conexión SOAP',
+                'mensaje' => $fault->getMessage(),
+                'offline' => $offline
+            ];
         }
     }
 
@@ -289,15 +316,26 @@ class SiatService
                 ];
             }
             $this->registrarTransaccion('cufd', $params, $response, SiatTransaccion::ESTADO_RECHAZO);
-            return ['success' => false, 'error' => 'Rechazado por SIAT',
-                'detalles' => $response->RespuestaCufd->mensajesList ?? 'Error desconocido'];
+            return [
+                'success' => false,
+                'error' => 'Rechazado por SIAT',
+                'detalles' => $response->RespuestaCufd->mensajesList ?? 'Error desconocido'
+            ];
         } catch (SoapFault $fault) {
             Log::error('SIAT getCufd: ' . $fault->getMessage());
             $offline = $this->isNetworkFailure($fault);
-            $this->registrarTransaccion('cufd', $params, $fault->getMessage(),
-                $offline ? SiatTransaccion::ESTADO_OFFLINE : SiatTransaccion::ESTADO_RECHAZO);
-            return ['success' => false, 'error' => 'Fallo de conexión SOAP',
-                'mensaje' => $fault->getMessage(), 'offline' => $offline];
+            $this->registrarTransaccion(
+                'cufd',
+                $params,
+                $fault->getMessage(),
+                $offline ? SiatTransaccion::ESTADO_OFFLINE : SiatTransaccion::ESTADO_RECHAZO
+            );
+            return [
+                'success' => false,
+                'error' => 'Fallo de conexión SOAP',
+                'mensaje' => $fault->getMessage(),
+                'offline' => $offline
+            ];
         }
     }
 
@@ -366,7 +404,11 @@ class SiatService
 
         try {
             $cred = $this->storeCredential(
-                SiatCodigo::TIPO_CUIS, $response['codigo'], null, now(), now()->addMonths(11)
+                SiatCodigo::TIPO_CUIS,
+                $response['codigo'],
+                null,
+                now(),
+                now()->addMonths(11)
             );
             return $cred->scovalor;
         } catch (Exception $e) {
@@ -461,8 +503,11 @@ class SiatService
 
         try {
             return $this->storeCredential(
-                SiatCodigo::TIPO_CUFD, $response['codigo'], $response['codigoControl'],
-                Carbon::now(), Carbon::parse($response['fechaVigencia'])
+                SiatCodigo::TIPO_CUFD,
+                $response['codigo'],
+                $response['codigoControl'],
+                Carbon::now(),
+                Carbon::parse($response['fechaVigencia'])
             );
         } catch (Exception $e) {
             Log::error('SIAT: fallo al persistir CUFD. ' . $e->getMessage());
@@ -484,12 +529,15 @@ class SiatService
         string $archive,
         string $issueDate,
         string $hashArchive,
-        ?int $facturaId = null
+        ?int $facturaId = null,
+        int $codigoDocumentoSector = 1,
+        int $codigoEmision = 1,
+        int $tipoFacturaDocumento = 1,
     ): array {
         $params = ['SolicitudServicioRecepcionFactura' => array_merge($this->getBaseParameters(), [
-            'codigoDocumentoSector' => 1,
-            'codigoEmision'         => 1,
-            'tipoFacturaDocumento'  => 1,
+            'codigoDocumentoSector' => $codigoDocumentoSector,
+            'codigoEmision'         => $codigoEmision,
+            'tipoFacturaDocumento'  => $tipoFacturaDocumento,
             'cuis'                  => $cuis,
             'cufd'                  => $cufd,
             'archivo'               => $archive,
@@ -498,27 +546,42 @@ class SiatService
         ])];
 
         try {
-            $client   = $this->getSoapClient('ServicioFacturacionCompraVenta');
+            $client   = $this->getSoapClient($this->resolverServicioFacturacion($codigoDocumentoSector));
             $response = $client->recepcionFactura($params);
             $r = $response->RespuestaServicioFacturacion ?? null;
 
             if ($r && !empty($r->transaccion)) {
                 $this->registrarTransaccion('recepcionFactura', $params, $response, SiatTransaccion::ESTADO_EXITO, $facturaId);
-                return ['status' => 'accepted', 'codigoRecepcion' => $r->codigoRecepcion ?? null,
-                    'mensaje' => 'Factura recibida por el SIAT', 'raw' => $response];
+                return [
+                    'status' => 'accepted',
+                    'codigoRecepcion' => $r->codigoRecepcion ?? null,
+                    'mensaje' => 'Factura recibida por el SIAT',
+                    'raw' => $response
+                ];
             }
 
             $this->registrarTransaccion('recepcionFactura', $params, $response, SiatTransaccion::ESTADO_RECHAZO, $facturaId);
-            return ['status' => 'rejected', 'codigoRecepcion' => null,
-                'mensaje' => $this->extractSiatMessage($r), 'raw' => $response];
+            return [
+                'status' => 'rejected',
+                'codigoRecepcion' => null,
+                'mensaje' => $this->extractSiatMessage($r),
+                'raw' => $response
+            ];
         } catch (SoapFault $fault) {
             Log::error('SIAT receiveInvoice: ' . $fault->getMessage());
             $offline = $this->isNetworkFailure($fault);
-            $this->registrarTransaccion('recepcionFactura', $params, $fault->getMessage(),
-                $offline ? SiatTransaccion::ESTADO_OFFLINE : SiatTransaccion::ESTADO_RECHAZO, $facturaId);
+            $this->registrarTransaccion(
+                'recepcionFactura',
+                $params,
+                $fault->getMessage(),
+                $offline ? SiatTransaccion::ESTADO_OFFLINE : SiatTransaccion::ESTADO_RECHAZO,
+                $facturaId
+            );
             return [
                 'status'  => $offline ? 'offline' : 'rejected',
-                'codigoRecepcion' => null, 'mensaje' => $fault->getMessage(), 'raw' => null,
+                'codigoRecepcion' => null,
+                'mensaje' => $fault->getMessage(),
+                'raw' => null,
             ];
         }
     }
@@ -527,12 +590,20 @@ class SiatService
      * Anula una factura ya aceptada por el SIAT.
      * status: 'accepted' | 'rejected' | 'offline'
      */
-    public function anularFactura(string $cuis, string $cufd, string $cuf, int $codigoMotivo, ?int $facturaId = null): array
-    {
+    public function anularFactura(
+        string $cuis,
+        string $cufd,
+        string $cuf,
+        int $codigoMotivo,
+        ?int $facturaId = null,
+        int $codigoDocumentoSector = 1,
+        int $codigoEmision = 1,
+        int $tipoFacturaDocumento = 1,
+    ): array {
         $params = ['SolicitudServicioAnulacionFactura' => array_merge($this->getBaseParameters(), [
-            'codigoDocumentoSector' => 1,
-            'codigoEmision'         => 1,
-            'tipoFacturaDocumento'  => 1,
+            'codigoDocumentoSector' => $codigoDocumentoSector,
+            'codigoEmision'         => $codigoEmision,
+            'tipoFacturaDocumento'  => $tipoFacturaDocumento,
             'cuis'                  => $cuis,
             'cufd'                  => $cufd,
             'cuf'                   => $cuf,
@@ -540,7 +611,7 @@ class SiatService
         ])];
 
         try {
-            $client   = $this->getSoapClient('ServicioFacturacionCompraVenta');
+            $client   = $this->getSoapClient($this->resolverServicioFacturacion($codigoDocumentoSector));
             $response = $client->anulacionFactura($params);
             $r = $response->RespuestaServicioFacturacion ?? null;
 
@@ -554,11 +625,17 @@ class SiatService
         } catch (SoapFault $fault) {
             Log::error('SIAT anularFactura: ' . $fault->getMessage());
             $offline = $this->isNetworkFailure($fault);
-            $this->registrarTransaccion('anulacionFactura', $params, $fault->getMessage(),
-                $offline ? SiatTransaccion::ESTADO_OFFLINE : SiatTransaccion::ESTADO_RECHAZO, $facturaId);
+            $this->registrarTransaccion(
+                'anulacionFactura',
+                $params,
+                $fault->getMessage(),
+                $offline ? SiatTransaccion::ESTADO_OFFLINE : SiatTransaccion::ESTADO_RECHAZO,
+                $facturaId
+            );
             return [
                 'status'  => $offline ? 'offline' : 'rejected',
-                'mensaje' => $fault->getMessage(), 'raw' => null,
+                'mensaje' => $fault->getMessage(),
+                'raw' => null,
             ];
         }
     }
@@ -568,19 +645,26 @@ class SiatService
      * real (reversionAnulacionFactura / solicitudReversionAnulacion): el
      * request es igual al de anulacionFactura pero sin codigoMotivo.
      */
-    public function reversionAnulacionFactura(string $cuis, string $cufd, string $cuf, ?int $facturaId = null): array
-    {
+    public function reversionAnulacionFactura(
+        string $cuis,
+        string $cufd,
+        string $cuf,
+        ?int $facturaId = null,
+        int $codigoDocumentoSector = 1,
+        int $codigoEmision = 1,
+        int $tipoFacturaDocumento = 1,
+    ): array {
         $params = ['SolicitudServicioReversionAnulacionFactura' => array_merge($this->getBaseParameters(), [
-            'codigoDocumentoSector' => 1,
-            'codigoEmision'         => 1,
-            'tipoFacturaDocumento'  => 1,
+            'codigoDocumentoSector' => $codigoDocumentoSector,
+            'codigoEmision'         => $codigoEmision,
+            'tipoFacturaDocumento'  => $tipoFacturaDocumento,
             'cuis'                  => $cuis,
             'cufd'                  => $cufd,
             'cuf'                   => $cuf,
         ])];
 
         try {
-            $client   = $this->getSoapClient('ServicioFacturacionCompraVenta');
+            $client   = $this->getSoapClient($this->resolverServicioFacturacion($codigoDocumentoSector));
             $response = $client->reversionAnulacionFactura($params);
             $r = $response->RespuestaServicioFacturacion ?? null;
 
@@ -594,11 +678,17 @@ class SiatService
         } catch (SoapFault $fault) {
             Log::error('SIAT reversionAnulacionFactura: ' . $fault->getMessage());
             $offline = $this->isNetworkFailure($fault);
-            $this->registrarTransaccion('reversionAnulacionFactura', $params, $fault->getMessage(),
-                $offline ? SiatTransaccion::ESTADO_OFFLINE : SiatTransaccion::ESTADO_RECHAZO, $facturaId);
+            $this->registrarTransaccion(
+                'reversionAnulacionFactura',
+                $params,
+                $fault->getMessage(),
+                $offline ? SiatTransaccion::ESTADO_OFFLINE : SiatTransaccion::ESTADO_RECHAZO,
+                $facturaId
+            );
             return [
                 'status'  => $offline ? 'offline' : 'rejected',
-                'mensaje' => $fault->getMessage(), 'raw' => null,
+                'mensaje' => $fault->getMessage(),
+                'raw' => null,
             ];
         }
     }
@@ -637,7 +727,7 @@ class SiatService
         ])];
 
         try {
-            $client   = $this->getSoapClient('ServicioFacturacionCompraVenta');
+            $client   = $this->getSoapClient($this->resolverServicioFacturacion($codigoDocumentoSector));
             $response = $client->verificacionEstadoFactura($params);
             $r = $response->RespuestaEstadoFactura ?? $response->RespuestaServicioFacturacion ?? null;
 
@@ -665,8 +755,13 @@ class SiatService
         } catch (SoapFault $fault) {
             Log::error('SIAT verificarEstadoFactura: ' . $fault->getMessage());
             $offline = $this->isNetworkFailure($fault);
-            $this->registrarTransaccion('verificacionEstadoFactura', $params, $fault->getMessage(),
-                $offline ? SiatTransaccion::ESTADO_OFFLINE : SiatTransaccion::ESTADO_RECHAZO, $facturaId);
+            $this->registrarTransaccion(
+                'verificacionEstadoFactura',
+                $params,
+                $fault->getMessage(),
+                $offline ? SiatTransaccion::ESTADO_OFFLINE : SiatTransaccion::ESTADO_RECHAZO,
+                $facturaId
+            );
             return [
                 'success' => false,
                 'status'  => 'error',
@@ -727,8 +822,12 @@ class SiatService
         } catch (SoapFault $fault) {
             Log::error('SIAT registrarEventoSignificativo: ' . $fault->getMessage());
             $offline = $this->isNetworkFailure($fault);
-            $this->registrarTransaccion('registroEventoSignificativo', $params, $fault->getMessage(),
-                $offline ? SiatTransaccion::ESTADO_OFFLINE : SiatTransaccion::ESTADO_RECHAZO);
+            $this->registrarTransaccion(
+                'registroEventoSignificativo',
+                $params,
+                $fault->getMessage(),
+                $offline ? SiatTransaccion::ESTADO_OFFLINE : SiatTransaccion::ESTADO_RECHAZO
+            );
             return [
                 'success' => false,
                 'offline' => $offline,
@@ -755,12 +854,15 @@ class SiatService
         string $hashArchivo,
         int $cantidadFacturas,
         string $codigoEvento,
-        ?string $cafc = null
+        ?string $cafc = null,
+        int $codigoDocumentoSector = 1,
+        int $codigoEmision = 2,
+        int $tipoFacturaDocumento = 1,
     ): array {
         $body = array_merge($this->getBaseParameters(), [
-            'codigoDocumentoSector' => 1,
-            'codigoEmision'         => 2, // offline
-            'tipoFacturaDocumento'  => 1,
+            'codigoDocumentoSector' => $codigoDocumentoSector,
+            'codigoEmision'         => $codigoEmision,
+            'tipoFacturaDocumento'  => $tipoFacturaDocumento,
             'cuis'                  => $cuis,
             'cufd'                  => $cufd,
             'archivo'               => $archivoBinario,
@@ -777,27 +879,41 @@ class SiatService
         $params = ['SolicitudServicioRecepcionPaquete' => $body];
 
         try {
-            $client   = $this->getSoapClient('ServicioFacturacionCompraVenta');
+            $client   = $this->getSoapClient($this->resolverServicioFacturacion($codigoDocumentoSector));
             $response = $client->recepcionPaqueteFactura($params);
             $r = $response->RespuestaServicioFacturacion ?? null;
 
             if ($r && !empty($r->transaccion)) {
                 $this->registrarTransaccion('recepcionPaqueteFactura', $params, $response, SiatTransaccion::ESTADO_EXITO);
-                return ['status' => 'received', 'codigoRecepcion' => $r->codigoRecepcion ?? null,
-                    'mensaje' => 'Paquete recibido por el SIAT, pendiente de validación', 'raw' => $response];
+                return [
+                    'status' => 'received',
+                    'codigoRecepcion' => $r->codigoRecepcion ?? null,
+                    'mensaje' => 'Paquete recibido por el SIAT, pendiente de validación',
+                    'raw' => $response
+                ];
             }
 
             $this->registrarTransaccion('recepcionPaqueteFactura', $params, $response, SiatTransaccion::ESTADO_RECHAZO);
-            return ['status' => 'rejected', 'codigoRecepcion' => null,
-                'mensaje' => $this->extractSiatMessage($r), 'raw' => $response];
+            return [
+                'status' => 'rejected',
+                'codigoRecepcion' => null,
+                'mensaje' => $this->extractSiatMessage($r),
+                'raw' => $response
+            ];
         } catch (SoapFault $fault) {
             Log::error('SIAT enviarPaqueteOffline: ' . $fault->getMessage());
             $offline = $this->isNetworkFailure($fault);
-            $this->registrarTransaccion('recepcionPaqueteFactura', $params, $fault->getMessage(),
-                $offline ? SiatTransaccion::ESTADO_OFFLINE : SiatTransaccion::ESTADO_RECHAZO);
+            $this->registrarTransaccion(
+                'recepcionPaqueteFactura',
+                $params,
+                $fault->getMessage(),
+                $offline ? SiatTransaccion::ESTADO_OFFLINE : SiatTransaccion::ESTADO_RECHAZO
+            );
             return [
                 'status'  => $offline ? 'offline' : 'rejected',
-                'codigoRecepcion' => null, 'mensaje' => $fault->getMessage(), 'raw' => null,
+                'codigoRecepcion' => null,
+                'mensaje' => $fault->getMessage(),
+                'raw' => null,
             ];
         }
     }
@@ -814,19 +930,25 @@ class SiatService
      * tuvieron un error real — sin esto, un solo documento malo tumbaría
      * todo el paquete completo.
      */
-    public function validarPaqueteOffline(string $cuis, string $cufd, string $codigoRecepcionPaquete): array
-    {
+    public function validarPaqueteOffline(
+        string $cuis,
+        string $cufd,
+        string $codigoRecepcionPaquete,
+        int $codigoDocumentoSector = 1,
+        int $codigoEmision = 2,
+        int $tipoFacturaDocumento = 1,
+    ): array {
         $params = ['SolicitudServicioValidacionRecepcionPaquete' => array_merge($this->getBaseParameters(), [
-            'codigoDocumentoSector' => 1,
-            'codigoEmision'         => 2,
-            'tipoFacturaDocumento'  => 1,
+            'codigoDocumentoSector' => $codigoDocumentoSector,
+            'codigoEmision'         => $codigoEmision,
+            'tipoFacturaDocumento'  => $tipoFacturaDocumento,
             'cuis'                  => $cuis,
             'cufd'                  => $cufd,
             'codigoRecepcion'       => $codigoRecepcionPaquete,
         ])];
 
         try {
-            $client   = $this->getSoapClient('ServicioFacturacionCompraVenta');
+            $client   = $this->getSoapClient($this->resolverServicioFacturacion($codigoDocumentoSector));
             $response = $client->validacionRecepcionPaqueteFactura($params);
             $r = $response->RespuestaServicioFacturacion ?? null;
 
@@ -839,8 +961,12 @@ class SiatService
                 default                              => 'rejected',
             };
 
-            $this->registrarTransaccion('validacionRecepcionPaqueteFactura', $params, $response,
-                $status === 'accepted' ? SiatTransaccion::ESTADO_EXITO : SiatTransaccion::ESTADO_RECHAZO);
+            $this->registrarTransaccion(
+                'validacionRecepcionPaqueteFactura',
+                $params,
+                $response,
+                $status === 'accepted' ? SiatTransaccion::ESTADO_EXITO : SiatTransaccion::ESTADO_RECHAZO
+            );
 
             return [
                 'status'   => $status,
@@ -851,8 +977,12 @@ class SiatService
         } catch (SoapFault $fault) {
             Log::error('SIAT validarPaqueteOffline: ' . $fault->getMessage());
             $offline = $this->isNetworkFailure($fault);
-            $this->registrarTransaccion('validacionRecepcionPaqueteFactura', $params, $fault->getMessage(),
-                $offline ? SiatTransaccion::ESTADO_OFFLINE : SiatTransaccion::ESTADO_RECHAZO);
+            $this->registrarTransaccion(
+                'validacionRecepcionPaqueteFactura',
+                $params,
+                $fault->getMessage(),
+                $offline ? SiatTransaccion::ESTADO_OFFLINE : SiatTransaccion::ESTADO_RECHAZO
+            );
             return [
                 'status'  => $offline ? 'offline' : 'rejected',
                 'mensaje' => $fault->getMessage(),
@@ -904,8 +1034,12 @@ class SiatService
         } catch (SoapFault $fault) {
             Log::error("SIAT {$operacion}: " . $fault->getMessage());
             $offline = $this->isNetworkFailure($fault);
-            $this->registrarTransaccion($operacion, $params, $fault->getMessage(),
-                $offline ? SiatTransaccion::ESTADO_OFFLINE : SiatTransaccion::ESTADO_RECHAZO);
+            $this->registrarTransaccion(
+                $operacion,
+                $params,
+                $fault->getMessage(),
+                $offline ? SiatTransaccion::ESTADO_OFFLINE : SiatTransaccion::ESTADO_RECHAZO
+            );
             return ['success' => false, 'offline' => $offline, 'mensaje' => $fault->getMessage()];
         }
     }
@@ -1005,8 +1139,12 @@ class SiatService
         } catch (SoapFault $fault) {
             Log::error('SIAT sincronizarFechaHora: ' . $fault->getMessage());
             $offline = $this->isNetworkFailure($fault);
-            $this->registrarTransaccion('sincronizarFechaHora', $params, $fault->getMessage(),
-                $offline ? SiatTransaccion::ESTADO_OFFLINE : SiatTransaccion::ESTADO_RECHAZO);
+            $this->registrarTransaccion(
+                'sincronizarFechaHora',
+                $params,
+                $fault->getMessage(),
+                $offline ? SiatTransaccion::ESTADO_OFFLINE : SiatTransaccion::ESTADO_RECHAZO
+            );
             return ['success' => false, 'offline' => $offline, 'mensaje' => $fault->getMessage()];
         }
     }
@@ -1049,12 +1187,26 @@ class SiatService
             $mensajes = [$mensajes];
         }
 
-        return collect($mensajes)->map(fn ($m) => [
+        return collect($mensajes)->map(fn($m) => [
             'codigo'        => $m->codigo ?? null,
             'descripcion'   => $m->descripcion ?? null,
             'advertencia'   => (bool) ($m->advertencia ?? false),
             'numeroArchivo' => isset($m->numeroArchivo) ? (int) $m->numeroArchivo : null,
             'numeroDetalle' => isset($m->numeroDetalle) ? (int) $m->numeroDetalle : null,
         ])->all();
+    }
+
+    protected function resolverServicioFacturacion(int $codigoDocumentoSector): string
+    {
+        $servicios = config('siat.servicios_por_sector', []);
+        if (isset($servicios[$codigoDocumentoSector])) {
+            return $servicios[$codigoDocumentoSector];
+        }
+
+        $modalidad = (int) ($this->getBaseParameters()['codigoModalidad'] ?? 2);
+
+        return $modalidad === 1
+            ? 'ServicioFacturacionElectronica'
+            : 'ServicioFacturacionComputarizada';
     }
 }

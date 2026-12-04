@@ -276,7 +276,15 @@ class FacturaController extends Controller
             ], 422);
         }
 
-        $resultado = $siat->verificarEstadoFactura($cuis, $factura->faccufd, $factura->faccuf, $factura->facid);
+        $resultado = $siat->verificarEstadoFactura(
+            $cuis,
+            $factura->faccufd,
+            $factura->faccuf,
+            $factura->facid,
+            (int) ($factura->facdocsec ?? Factura::SECTOR_COMPRA_VENTA),
+            (int) ($factura->facemision ?? ($factura->facsiatest === Factura::SIAT_OFFLINE ? Factura::EMISION_OFFLINE : Factura::EMISION_ONLINE)),
+            (int) ($factura->factipfac ?? Factura::TIPO_CON_CREDITO_FISCAL),
+        );
 
         if (!($resultado['success'] ?? false)) {
             return response()->json([

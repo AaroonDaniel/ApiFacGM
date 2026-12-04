@@ -149,10 +149,6 @@ class ContingenciaService
         // un paquete aparte — ver enviarPaqueteCafc(). orderBy('facid'):
         // orden determinístico — hace falta para que facnumeroarchivo (la
         // posición dentro del .tar) sea reproducible al validar después.
-        // whereNull('faccafc'): las transcritas de talón preimpreso van en
-        // un paquete aparte — ver enviarPaqueteCafc(). orderBy('facid'):
-        // orden determinístico — hace falta para que facnumeroarchivo (la
-        // posición dentro del .tar) sea reproducible al validar después.
         $facturas = $evento->facturas()->where('facsiatest', Factura::SIAT_OFFLINE)
             ->whereNull('faccafc')
             ->orderBy('facid')
@@ -232,6 +228,7 @@ class ContingenciaService
 
         // --- Empaquetar y enviar ---
         $paquete = [];
+        $primeraFactura = null;
         $numeroArchivo = 0;
         foreach ($facturas as $factura) {
             if (!$factura->facxmlpath || !Storage::disk('local')->exists($factura->facxmlpath)) {
@@ -242,6 +239,7 @@ class ContingenciaService
             $factura->update(['facnumeroarchivo' => $numeroArchivo]);
             $xml = gzdecode(Storage::disk('local')->get($factura->facxmlpath));
             $paquete[] = ['cuf' => $factura->faccuf, 'xml' => $xml];
+            $primeraFactura ??= $factura;
         }
 
         if (empty($paquete)) {
@@ -259,7 +257,11 @@ class ContingenciaService
             now()->format('Y-m-d\TH:i:s.v'),
             $armado['hash'],
             $armado['cantidad'],
-            (string) $evento->evecodrec
+            (string) $evento->evecodrec,
+            null,
+            (int) ($primeraFactura?->facdocsec ?? Factura::SECTOR_COMPRA_VENTA),
+            Factura::EMISION_OFFLINE,
+            (int) ($primeraFactura?->factipfac ?? Factura::TIPO_CON_CREDITO_FISCAL)
         );
 
         if (($envio['status'] ?? null) !== 'received') {
@@ -295,8 +297,6 @@ class ContingenciaService
             throw new \Exception('Sin CUIS/CUFD vigente para validar el paquete.');
         }
 
-        $resultado = $siat->validarPaqueteOffline($cuis, $cufd->scovalor, (string) $evento->evecodrecpaq);
-
         // whereNull('faccafc'): el paquete CAFC (si existe) es uno aparte,
         // con su propio codigoRecepcion — ver validarCafc(). No hay que
         // confundir el resultado de uno con las facturas del otro.
@@ -304,6 +304,17 @@ class ContingenciaService
             ->where('facsiatest', Factura::SIAT_EMPAQUETADA)
             ->whereNull('faccafc')
             ->get();
+
+        $primeraFactura = $facturas->first();
+
+        $resultado = $siat->validarPaqueteOffline(
+            $cuis,
+            $cufd->scovalor,
+            (string) $evento->evecodrecpaq,
+            (int) ($primeraFactura?->facdocsec ?? Factura::SECTOR_COMPRA_VENTA),
+            Factura::EMISION_OFFLINE,
+            (int) ($primeraFactura?->factipfac ?? Factura::TIPO_CON_CREDITO_FISCAL)
+        );
 
         $this->aplicarResultadoValidacion($facturas, $resultado, new NotificacionFacturaService());
 
@@ -403,14 +414,14 @@ class ContingenciaService
         }
 
         $paquete = [];
-        $numeroArchivo = 0;
+        $primeraFactura = null;
         foreach ($facturas as $factura) {
             if (!$factura->facxmlpath || !Storage::disk('local')->exists($factura->facxmlpath)) {
                 Log::error("Contingencia CAFC: factura #{$factura->facnro} sin XML guardado, se omite del paquete.");
                 continue;
             }
-            $numeroArchivo++;
             $paquete[] = ['cuf' => $factura->faccuf, 'xml' => gzdecode(Storage::disk('local')->get($factura->facxmlpath))];
+            $primeraFactura ??= $factura;
         }
 
         if (empty($paquete)) {
@@ -429,7 +440,10 @@ class ContingenciaService
             $armado['hash'],
             $armado['cantidad'],
             (string) $evento->evecodrec,
-            $facturas->first()->faccafc
+            $primeraFactura->faccafc,
+            (int) ($primeraFactura->facdocsec ?? Factura::SECTOR_COMPRA_VENTA),
+            Factura::EMISION_OFFLINE,
+            (int) ($primeraFactura->factipfac ?? Factura::TIPO_CON_CREDITO_FISCAL)
         );
 
         if (($envio['status'] ?? null) !== 'received') {
@@ -480,11 +494,20 @@ class ContingenciaService
             throw new \Exception('Sin CUIS/CUFD vigente para validar el paquete CAFC.');
         }
 
-        $resultado = $siat->validarPaqueteOffline($cuis, $cufd->scovalor, $paqueteCafc->paqcodrec);
-
         $facturas = $paqueteCafc->facturas()
             ->where('facsiatest', Factura::SIAT_EMPAQUETADA)
             ->get();
+
+        $primeraFactura = $facturas->first();
+
+        $resultado = $siat->validarPaqueteOffline(
+            $cuis,
+            $cufd->scovalor,
+            $paqueteCafc->paqcodrec,
+            (int) ($primeraFactura?->facdocsec ?? Factura::SECTOR_COMPRA_VENTA),
+            Factura::EMISION_OFFLINE,
+            (int) ($primeraFactura?->factipfac ?? Factura::TIPO_CON_CREDITO_FISCAL)
+        );
 
         $this->aplicarResultadoValidacion($facturas, $resultado, new NotificacionFacturaService());
 
