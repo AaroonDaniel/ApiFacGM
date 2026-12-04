@@ -15,12 +15,11 @@ use App\Models\Secuencia;
 use App\Models\SiatCodigo;
 use App\Models\TipoDocumentoIdentidad;
 use App\Models\UnidadMedida;
-use Carbon\Carbon;
+use Exception;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
-use Exception;
 use Throwable;
 
 /**
@@ -36,9 +35,10 @@ class EmisionService
      *
      * @param Emisor     $emisor
      * @param PuntoVenta $puntoVenta  Dosificación a la que pertenece la factura.
-     * @param array      $datos  ['cliente' => [...], 'detalle' => [...], 'metodo_pago' => int,
-     *                            'descuento_adicional' => float, 'referencia_externa' => ?string,
-     *                            'sistema_origen' => string]
+     * @param array      $datos       ['cliente' => [...], 'detalle' => [...], 'metodo_pago' => int,
+     *                                 'descuento_adicional' => float, 'referencia_externa' => ?string,
+     *                                 'sistema_origen' => string, 'codigo_documento_sector' => ?int,
+     *                                 'tipo_factura_documento' => ?int]
      */
     public function emitir(Emisor $emisor, PuntoVenta $puntoVenta, array $datos): Factura
     {
@@ -61,6 +61,9 @@ class EmisionService
             }
         }
 
+        $codigoDocumentoSector = (int) ($datos['codigo_documento_sector'] ?? Factura::SECTOR_COMPRA_VENTA);
+        $tipoFacturaDocumento  = (int) ($datos['tipo_factura_documento'] ?? Factura::TIPO_CON_CREDITO_FISCAL);
+
         $this->validarCatalogos($emisor, $datos);
         $moneda = $this->resolverMoneda($datos);
         $montoGiftCard = (float) ($datos['monto_gift_card'] ?? 0);
@@ -68,34 +71,45 @@ class EmisionService
 
         // -------- FASE 1: persistir --------
         try {
-            $factura = DB::transaction(function () use ($emisor, $puntoVenta, $datos, $moneda, $montoGiftCard) {
-                $numero = $this->siguienteNumero($emisor, $puntoVenta);
+            $factura = DB::transaction(function () use (
+                $emisor,
+                $puntoVenta,
+                $datos,
+                $moneda,
+                $montoGiftCard,
+                $codigoDocumentoSector,
+                $tipoFacturaDocumento
+            ) {
+                $numero = $this->siguienteNumero($emisor, $puntoVenta, $codigoDocumentoSector);
 
                 $totales = $this->calcularTotales($datos['detalle'], $datos['descuento_adicional'] ?? 0, $montoGiftCard);
 
                 $factura = Factura::create([
-                    'emiid'        => $emisor->emiid,
-                    'facsuc'       => $puntoVenta->pvsuc,
-                    'facpdv'       => $puntoVenta->pvpdv,
-                    'facnro'       => $numero,
-                    'facfch'       => now()->format('Y-m-d'),
-                    'fachora'      => now(),
-                    'facnomrazon'  => strtoupper($datos['cliente']['nombre_razon_social']),
-                    'facnumdoc'    => $datos['cliente']['numero_documento'],
-                    'factipodoc'   => $datos['cliente']['tipo_documento'],
-                    'faccompl'     => $datos['cliente']['complemento'] ?? null,
-                    'facemail'     => $datos['email'] ?? null,
-                    'facmetpag'    => $datos['metodo_pago'],
-                    'facmonto'     => $totales['total'],
-                    'facmontoiva'  => $totales['sujeto_iva'],
-                    'facdesc'      => $datos['descuento_adicional'] ?? 0,
-                    'faccodmon'       => $moneda['codigo'],
-                    'factipocambio'   => $moneda['tipo_cambio'],
+                    'emiid'            => $emisor->emiid,
+                    'facsuc'           => $puntoVenta->pvsuc,
+                    'facpdv'           => $puntoVenta->pvpdv,
+                    'facnro'           => $numero,
+                    'facdocsec'        => $codigoDocumentoSector,
+                    'facemision'       => Factura::EMISION_ONLINE,
+                    'factipfac'        => $tipoFacturaDocumento,
+                    'facfch'           => now()->format('Y-m-d'),
+                    'fachora'          => now(),
+                    'facnomrazon'      => strtoupper($datos['cliente']['nombre_razon_social']),
+                    'facnumdoc'        => $datos['cliente']['numero_documento'],
+                    'factipodoc'       => $datos['cliente']['tipo_documento'],
+                    'faccompl'         => $datos['cliente']['complemento'] ?? null,
+                    'facemail'         => $datos['email'] ?? null,
+                    'facmetpag'        => $datos['metodo_pago'],
+                    'facmonto'         => $totales['total'],
+                    'facmontoiva'      => $totales['sujeto_iva'],
+                    'facdesc'          => $datos['descuento_adicional'] ?? 0,
+                    'faccodmon'        => $moneda['codigo'],
+                    'factipocambio'    => $moneda['tipo_cambio'],
                     'facmontogiftcard' => $montoGiftCard > 0 ? $montoGiftCard : null,
-                    'facest'       => Factura::ESTADO_VIGENTE,
-                    'facsiatest'   => Factura::SIAT_PENDIENTE,
-                    'facsisorig'   => $datos['sistema_origen'],
-                    'facrefext'    => $datos['referencia_externa'] ?? null,
+                    'facest'           => Factura::ESTADO_VIGENTE,
+                    'facsiatest'       => Factura::SIAT_PENDIENTE,
+                    'facsisorig'       => $datos['sistema_origen'],
+                    'facrefext'        => $datos['referencia_externa'] ?? null,
                 ]);
 
                 foreach ($datos['detalle'] as $linea) {
@@ -178,8 +192,7 @@ class EmisionService
                 // que el SIAT rechazaría recién al validar el paquete
                 // completo — arrastrando también a las facturas offline
                 // que sí llegaron a tiempo. Se corta acá: requiere
-                // facturación manual (CAFC, todavía no implementada) o
-                // cerrar el evento a mano.
+                // facturación manual (CAFC) o cerrar el evento a mano.
                 if ($eventoActivo->excedioLimiteOffline()) {
                     $factura->update(['facsiatest' => Factura::SIAT_ERROR]);
                     Log::critical("Factura #{$factura->facnro}: evento {$eventoActivo->eveid} superó las "
@@ -220,19 +233,25 @@ class EmisionService
             return;
         }
 
-        // Construir CUF + XML.
+        // Construir CUF + XML en modo online.
         $factura->load('detalles');
-        $builder = new SiatXmlBuilder($factura, $emisor, $cufd->scovalor, $cufd->scocodctrl);
-        $xml     = $builder->buildXml();
-        $gzip    = $builder->getGzipArchive();
-        $cuf     = $builder->generateCuf();
-        $hash    = hash('sha256', $xml);
+        $builder = new SiatXmlBuilder(
+            $factura,
+            $emisor,
+            $cufd->scovalor,
+            $cufd->scocodctrl,
+            SiatXmlBuilder::EMISION_ONLINE
+        );
+        $xml  = $builder->buildXml();
+        $gzip = $builder->getGzipArchive();
+        $cuf  = $builder->generateCuf();
+        $hash = hash('sha256', $xml);
 
         $factura->update([
-            'faccuf'      => $cuf,
-            'faccufd'     => $cufd->scovalor,
-            'facxmlhash'  => $hash,
-            'facleyenda'  => $builder->getLeyendaUsada(),
+            'faccuf'     => $cuf,
+            'faccufd'    => $cufd->scovalor,
+            'facxmlhash' => $hash,
+            'facleyenda' => $builder->getLeyendaUsada(),
         ]);
 
         // Obtener CUIS y enviar.
@@ -243,7 +262,17 @@ class EmisionService
             return;
         }
 
-        $resp = $siat->receiveInvoice($cuis, $cufd->scovalor, $gzip, now()->format('Y-m-d\TH:i:s.v'), $hash, $factura->facid);
+        $resp = $siat->receiveInvoice(
+            $cuis,
+            $cufd->scovalor,
+            $gzip,
+            now()->format('Y-m-d\TH:i:s.v'),
+            $hash,
+            $factura->facid,
+            (int) ($factura->facdocsec ?? Factura::SECTOR_COMPRA_VENTA),
+            (int) ($factura->facemision ?? Factura::EMISION_ONLINE),
+            (int) ($factura->factipfac ?? Factura::TIPO_CON_CREDITO_FISCAL)
+        );
 
         switch ($resp['status']) {
             case 'accepted':
@@ -271,8 +300,28 @@ class EmisionService
                 break;
 
             case 'offline':
-                $path = $this->guardarXml($gzip, $factura);
-                $factura->update(['facsiatest' => Factura::SIAT_OFFLINE, 'facxmlpath' => $path]);
+                // El intento online falló por red: reconstruir CUF + XML con
+                // codigoEmision = 2 (offline) conservando facleyenda ya guardada.
+                $builderOffline = new SiatXmlBuilder(
+                    $factura,
+                    $emisor,
+                    $cufd->scovalor,
+                    $cufd->scocodctrl,
+                    SiatXmlBuilder::EMISION_OFFLINE
+                );
+                $xmlOffline  = $builderOffline->buildXml();
+                $gzipOffline = $builderOffline->getGzipArchive();
+                $cufOffline  = $builderOffline->generateCuf();
+                $hashOffline = hash('sha256', $xmlOffline);
+
+                $path = $this->guardarXml($gzipOffline, $factura);
+                $factura->update([
+                    'faccuf'     => $cufOffline,
+                    'facxmlhash' => $hashOffline,
+                    'facemision' => Factura::EMISION_OFFLINE,
+                    'facsiatest' => Factura::SIAT_OFFLINE,
+                    'facxmlpath' => $path,
+                ]);
                 $contingencia->acoplar($factura, $emisor, $cufd->scovalor, $cufd->scocodctrl);
                 Log::warning("Factura #{$factura->facnro} en offline (SIAT inaccesible).");
                 break;
@@ -299,7 +348,8 @@ class EmisionService
      * @param array $datos ['cliente'=>[...], 'detalle'=>[...], 'metodo_pago'=>int,
      *                      'descuento_adicional'=>float, 'referencia_externa'=>?string,
      *                      'sistema_origen'=>string, 'numero_factura'=>int,
-     *                      'codigo_cafc'=>string, 'fecha_emision'=>\Carbon\CarbonInterface]
+     *                      'codigo_cafc'=>string, 'fecha_emision'=>\Carbon\CarbonInterface,
+     *                      'codigo_documento_sector'=>?int, 'tipo_factura_documento'=>?int]
      */
     public function emitirCafc(Emisor $emisor, PuntoVenta $puntoVenta, array $datos): Factura
     {
@@ -328,6 +378,9 @@ class EmisionService
                 . "PDV {$puntoVenta->pvpdv}; no se puede transcribir una factura CAFC sin una contingencia asociada.");
         }
 
+        $codigoDocumentoSector = (int) ($datos['codigo_documento_sector'] ?? Factura::SECTOR_COMPRA_VENTA);
+        $tipoFacturaDocumento  = (int) ($datos['tipo_factura_documento'] ?? Factura::TIPO_CON_CREDITO_FISCAL);
+
         $rango = $this->validarRangoCafc($emisor, $puntoVenta, $datos['codigo_cafc'], $datos['numero_factura']);
         $this->validarCatalogos($emisor, $datos);
         $moneda = $this->resolverMoneda($datos);
@@ -335,34 +388,46 @@ class EmisionService
         $this->validarGiftCard($datos['metodo_pago'], $montoGiftCard);
 
         try {
-            $factura = DB::transaction(function () use ($emisor, $puntoVenta, $evento, $datos, $moneda, $montoGiftCard) {
+            $factura = DB::transaction(function () use (
+                $emisor,
+                $puntoVenta,
+                $evento,
+                $datos,
+                $moneda,
+                $montoGiftCard,
+                $codigoDocumentoSector,
+                $tipoFacturaDocumento
+            ) {
                 $totales = $this->calcularTotales($datos['detalle'], $datos['descuento_adicional'] ?? 0, $montoGiftCard);
 
                 $factura = Factura::create([
-                    'emiid'        => $emisor->emiid,
-                    'facsuc'       => $puntoVenta->pvsuc,
-                    'facpdv'       => $puntoVenta->pvpdv,
-                    'facnro'       => $datos['numero_factura'],
-                    'facfch'       => $datos['fecha_emision']->format('Y-m-d'),
-                    'fachora'      => $datos['fecha_emision'],
-                    'facnomrazon'  => strtoupper($datos['cliente']['nombre_razon_social']),
-                    'facnumdoc'    => $datos['cliente']['numero_documento'],
-                    'factipodoc'   => $datos['cliente']['tipo_documento'],
-                    'faccompl'     => $datos['cliente']['complemento'] ?? null,
-                    'facemail'     => $datos['email'] ?? null,
-                    'facmetpag'    => $datos['metodo_pago'],
-                    'facmonto'     => $totales['total'],
-                    'facmontoiva'  => $totales['sujeto_iva'],
-                    'facdesc'      => $datos['descuento_adicional'] ?? 0,
-                    'faccodmon'       => $moneda['codigo'],
-                    'factipocambio'   => $moneda['tipo_cambio'],
+                    'emiid'            => $emisor->emiid,
+                    'facsuc'           => $puntoVenta->pvsuc,
+                    'facpdv'           => $puntoVenta->pvpdv,
+                    'facnro'           => $datos['numero_factura'],
+                    'facdocsec'        => $codigoDocumentoSector,
+                    'facemision'       => Factura::EMISION_OFFLINE,
+                    'factipfac'        => $tipoFacturaDocumento,
+                    'facfch'           => $datos['fecha_emision']->format('Y-m-d'),
+                    'fachora'          => $datos['fecha_emision'],
+                    'facnomrazon'      => strtoupper($datos['cliente']['nombre_razon_social']),
+                    'facnumdoc'        => $datos['cliente']['numero_documento'],
+                    'factipodoc'       => $datos['cliente']['tipo_documento'],
+                    'faccompl'         => $datos['cliente']['complemento'] ?? null,
+                    'facemail'         => $datos['email'] ?? null,
+                    'facmetpag'        => $datos['metodo_pago'],
+                    'facmonto'         => $totales['total'],
+                    'facmontoiva'      => $totales['sujeto_iva'],
+                    'facdesc'          => $datos['descuento_adicional'] ?? 0,
+                    'faccodmon'        => $moneda['codigo'],
+                    'factipocambio'    => $moneda['tipo_cambio'],
                     'facmontogiftcard' => $montoGiftCard > 0 ? $montoGiftCard : null,
-                    'facest'       => Factura::ESTADO_VIGENTE,
-                    'facsiatest'   => Factura::SIAT_PENDIENTE,
-                    'facsisorig'   => $datos['sistema_origen'],
-                    'facrefext'    => $datos['referencia_externa'] ?? null,
-                    'faceveid'     => $evento->eveid,
-                    'faccafc'      => $datos['codigo_cafc'],
+                    'facest'           => Factura::ESTADO_VIGENTE,
+                    'facsiatest'       => Factura::SIAT_PENDIENTE,
+                    'facsisorig'       => $datos['sistema_origen'],
+                    'facrefext'        => $datos['referencia_externa'] ?? null,
+                    'faceveid'         => $evento->eveid,
+                    'faccafc'          => $datos['codigo_cafc'],
                 ]);
 
                 foreach ($datos['detalle'] as $linea) {
@@ -429,8 +494,12 @@ class EmisionService
 
             $factura->load('detalles');
             $builder = new SiatXmlBuilder(
-                $factura, $emisor, $cufd->scovalor, $cufd->scocodctrl,
-                SiatXmlBuilder::EMISION_OFFLINE, $factura->faccafc
+                $factura,
+                $emisor,
+                $cufd->scovalor,
+                $cufd->scocodctrl,
+                SiatXmlBuilder::EMISION_OFFLINE,
+                $factura->faccafc
             );
             $xml  = $builder->buildXml();
             $gzip = $builder->getGzipArchive();
@@ -445,7 +514,11 @@ class EmisionService
             ]);
 
             $path = $this->guardarXml($gzip, $factura);
-            $factura->update(['facsiatest' => Factura::SIAT_OFFLINE, 'facxmlpath' => $path]);
+            $factura->update([
+                'facemision' => Factura::EMISION_OFFLINE,
+                'facsiatest' => Factura::SIAT_OFFLINE,
+                'facxmlpath' => $path,
+            ]);
         } catch (Throwable $e) {
             $factura->update(['facsiatest' => Factura::SIAT_ERROR]);
             Log::error("Factura CAFC #{$factura->facnro}: error al construir el XML. " . $e->getMessage());
@@ -464,11 +537,17 @@ class EmisionService
         ContingenciaService $contingencia
     ): void {
         $factura->load('detalles');
-        $builder = new SiatXmlBuilder($factura, $emisor, $cufdValor, $controlCode);
-        $xml     = $builder->buildXml();
-        $gzip    = $builder->getGzipArchive();
-        $cuf     = $builder->generateCuf();
-        $hash    = hash('sha256', $xml);
+        $builder = new SiatXmlBuilder(
+            $factura,
+            $emisor,
+            $cufdValor,
+            $controlCode,
+            SiatXmlBuilder::EMISION_OFFLINE
+        );
+        $xml  = $builder->buildXml();
+        $gzip = $builder->getGzipArchive();
+        $cuf  = $builder->generateCuf();
+        $hash = hash('sha256', $xml);
 
         $factura->update([
             'faccuf'     => $cuf,
@@ -478,7 +557,11 @@ class EmisionService
         ]);
 
         $path = $this->guardarXml($gzip, $factura);
-        $factura->update(['facsiatest' => Factura::SIAT_OFFLINE, 'facxmlpath' => $path]);
+        $factura->update([
+            'facemision' => Factura::EMISION_OFFLINE,
+            'facsiatest' => Factura::SIAT_OFFLINE,
+            'facxmlpath' => $path,
+        ]);
 
         $contingencia->acoplar($factura, $emisor, $cufdValor, $controlCode);
     }
@@ -486,16 +569,6 @@ class EmisionService
     /**
      * Valida que el número de factura transcrito caiga dentro de un rango
      * CAFC autorizado y vigente para este emisor+punto de venta.
-     *
-     * El rango en sí es 100% administrativo — el SIN lo entrega por el
-     * portal del SIAT junto al talonario físico preimpreso, no hay
-     * operación SOAP para "consultar" esto — pero validarlo LOCALMENTE
-     * antes de construir el XML es indispensable: un error de tipeo al
-     * transcribir (ej. un número que se pasa del rango físico autorizado
-     * del talonario) recién se detectaría cuando el SIAT rechace el
-     * paquete offline completo, arrastrando a las demás facturas del
-     * mismo envío — mucho después y con mucho menos contexto que un 422
-     * inmediato acá.
      */
     private function validarRangoCafc(Emisor $emisor, PuntoVenta $puntoVenta, string $codigoCafc, int $numeroFactura): RangoCafc
     {
@@ -524,10 +597,6 @@ class EmisionService
      * siat:sincronizar-catalogos) — evita construir un CUF/XML con un
      * código inventado que de todas formas terminaría rechazado por el
      * SIAT, con un mensaje más claro y sin gastar el número de secuencia.
-     *
-     * Actividad/ProductoServicio son POR EMISOR (dependen de qué tiene
-     * habilitado ese NIT); UnidadMedida/MetodoPago/TipoDocumentoIdentidad
-     * son catálogos globales del SIN.
      */
     private function validarCatalogos(Emisor $emisor, array $datos): void
     {
@@ -558,12 +627,15 @@ class EmisionService
         }
     }
 
-    private function siguienteNumero(Emisor $emisor, PuntoVenta $puntoVenta): int
-    {
+    private function siguienteNumero(
+        Emisor $emisor,
+        PuntoVenta $puntoVenta,
+        int $codigoDocumentoSector = Factura::SECTOR_COMPRA_VENTA
+    ): int {
         $secuencia = Secuencia::where('emiid', $emisor->emiid)
             ->where('secsuc', $puntoVenta->pvsuc)
             ->where('secpdv', $puntoVenta->pvpdv)
-            ->where('sectipodoc', 1)
+            ->where('sectipodoc', $codigoDocumentoSector)
             ->lockForUpdate()
             ->first();
 
@@ -595,14 +667,7 @@ class EmisionService
     }
 
     /**
-     * Resuelve codigoMoneda/tipoCambio de los datos de entrada. BOLIVIANO
-     * (moncod=1) es el único caso real de producción y no requiere
-     * tipoCambio explícito (se fija en 1.0); cualquier otra moneda —
-     * relevante solo para los casos de prueba de moneda extranjera de la
-     * certificación Fase 1 del SIN— exige que el tipo de cambio venga
-     * explícito y mayor a 0, porque montoTotalMoneda = montoTotal /
-     * tipoCambio y una división por 0 o un valor inventado haría que el
-     * validador del SIN rechace el XML por inconsistencia aritmética.
+     * Resuelve codigoMoneda/tipoCambio de los datos de entrada.
      */
     private function resolverMoneda(array $datos): array
     {
@@ -625,13 +690,7 @@ class EmisionService
     }
 
     /**
-     * El SIN valida que el pago con gift card corresponda al método de
-     * pago declarado — confirmado en vivo contra el SIAT piloto real: un
-     * montoGiftCard > 0 con un método de pago que no incluye "GIFT" (ej.
-     * DÉBITO AUTOMÁTICO - VALE, código 299) se rechaza con "MONTO GIFT
-     * CARD NO CORRESPONDE AL METODO DE PAGO". Se valida acá con el mismo
-     * criterio (mpadesc contiene GIFT) para dar un 422 inmediato en vez de
-     * esperar el rechazo remoto.
+     * Valida que el pago con gift card corresponda al método de pago declarado.
      */
     private function validarGiftCard(int $metodoPago, float $montoGiftCard): void
     {
