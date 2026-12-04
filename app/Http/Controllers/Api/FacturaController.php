@@ -9,8 +9,8 @@ use App\Services\AnulacionService;
 use App\Services\EmisionService;
 use App\Services\SiatService;
 use Carbon\Carbon;
-use Illuminate\Http\Request;
 use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
 use Throwable;
 
 class FacturaController extends Controller
@@ -34,6 +34,8 @@ class FacturaController extends Controller
             'punto_venta.punto_venta'         => 'nullable|integer|min:0',
             'referencia_externa'              => 'nullable|string|max:100',
             'metodo_pago'                     => 'required|integer',
+            'codigo_documento_sector'         => 'nullable|integer|min:1',
+            'tipo_factura_documento'          => 'nullable|integer|in:1,2,3',
             'descuento_adicional'             => 'nullable|numeric|min:0',
             'moneda.codigo'                   => 'nullable|integer',
             'moneda.tipo_cambio'              => 'nullable|numeric|gt:0',
@@ -65,15 +67,17 @@ class FacturaController extends Controller
         // 3. Delegar la emisión al servicio.
         try {
             $factura = $this->emisionService->emitir($emisor, $pv, [
-                'cliente'             => $datos['cliente'],
-                'detalle'             => $datos['detalle'],
-                'metodo_pago'         => $datos['metodo_pago'],
-                'descuento_adicional' => $datos['descuento_adicional'] ?? 0,
-                'moneda'              => $datos['moneda'] ?? [],
-                'monto_gift_card'     => $datos['monto_gift_card'] ?? 0,
-                'referencia_externa'  => $datos['referencia_externa'] ?? null,
-                'email'               => $datos['cliente']['email'] ?? null,
-                'sistema_origen'      => $request->attributes->get('sistemaCliente')->siscod,
+                'cliente'                 => $datos['cliente'],
+                'detalle'                 => $datos['detalle'],
+                'metodo_pago'             => $datos['metodo_pago'],
+                'codigo_documento_sector' => $datos['codigo_documento_sector'] ?? Factura::SECTOR_COMPRA_VENTA,
+                'tipo_factura_documento'  => $datos['tipo_factura_documento'] ?? Factura::TIPO_CON_CREDITO_FISCAL,
+                'descuento_adicional'     => $datos['descuento_adicional'] ?? 0,
+                'moneda'                  => $datos['moneda'] ?? [],
+                'monto_gift_card'         => $datos['monto_gift_card'] ?? 0,
+                'referencia_externa'      => $datos['referencia_externa'] ?? null,
+                'email'                   => $datos['cliente']['email'] ?? null,
+                'sistema_origen'          => $request->attributes->get('sistemaCliente')->siscod,
             ]);
         } catch (Throwable $e) {
             return response()->json([
@@ -109,10 +113,12 @@ class FacturaController extends Controller
             'punto_venta.sucursal'            => 'nullable|integer|min:0',
             'punto_venta.punto_venta'         => 'nullable|integer|min:0',
             'numero_factura'                  => 'required|integer|min:1',
-            'codigo_cafc'                      => 'required|string|max:50',
+            'codigo_cafc'                     => 'required|string|max:50',
             'fecha_emision'                   => 'required|date|before_or_equal:now',
             'referencia_externa'              => 'nullable|string|max:100',
             'metodo_pago'                     => 'required|integer',
+            'codigo_documento_sector'         => 'nullable|integer|min:1',
+            'tipo_factura_documento'          => 'nullable|integer|in:1,2,3',
             'descuento_adicional'             => 'nullable|numeric|min:0',
             'moneda.codigo'                   => 'nullable|integer',
             'moneda.tipo_cambio'              => 'nullable|numeric|gt:0',
@@ -142,18 +148,20 @@ class FacturaController extends Controller
 
         try {
             $factura = $this->emisionService->emitirCafc($emisor, $pv, [
-                'cliente'             => $datos['cliente'],
-                'detalle'             => $datos['detalle'],
-                'metodo_pago'         => $datos['metodo_pago'],
-                'descuento_adicional' => $datos['descuento_adicional'] ?? 0,
-                'moneda'              => $datos['moneda'] ?? [],
-                'monto_gift_card'     => $datos['monto_gift_card'] ?? 0,
-                'referencia_externa'  => $datos['referencia_externa'] ?? null,
-                'email'               => $datos['cliente']['email'] ?? null,
-                'sistema_origen'      => $request->attributes->get('sistemaCliente')->siscod,
-                'numero_factura'      => $datos['numero_factura'],
-                'codigo_cafc'         => $datos['codigo_cafc'],
-                'fecha_emision'       => Carbon::parse($datos['fecha_emision']),
+                'cliente'                 => $datos['cliente'],
+                'detalle'                 => $datos['detalle'],
+                'metodo_pago'             => $datos['metodo_pago'],
+                'codigo_documento_sector' => $datos['codigo_documento_sector'] ?? Factura::SECTOR_COMPRA_VENTA,
+                'tipo_factura_documento'  => $datos['tipo_factura_documento'] ?? Factura::TIPO_CON_CREDITO_FISCAL,
+                'descuento_adicional'     => $datos['descuento_adicional'] ?? 0,
+                'moneda'                  => $datos['moneda'] ?? [],
+                'monto_gift_card'         => $datos['monto_gift_card'] ?? 0,
+                'referencia_externa'      => $datos['referencia_externa'] ?? null,
+                'email'                   => $datos['cliente']['email'] ?? null,
+                'sistema_origen'          => $request->attributes->get('sistemaCliente')->siscod,
+                'numero_factura'          => $datos['numero_factura'],
+                'codigo_cafc'             => $datos['codigo_cafc'],
+                'fecha_emision'           => Carbon::parse($datos['fecha_emision']),
             ]);
         } catch (Throwable $e) {
             return response()->json([
@@ -312,18 +320,21 @@ class FacturaController extends Controller
         return [
             'exito'   => in_array($factura->facsiatest, [Factura::SIAT_ACEPTADA, Factura::SIAT_OFFLINE]),
             'factura' => [
-                'id'               => $factura->facid,
-                'numero'           => $factura->facnro,
-                'cuf'              => $factura->faccuf,
-                'cufd'             => $factura->faccufd,
-                'hash_sha256'      => $factura->facxmlhash,
-                'codigo_cafc'      => $factura->faccafc,
-                'estado'           => $factura->facest,
-                'siat_estado'      => $factura->facsiatest,
-                'codigo_recepcion' => $factura->faccodrec,
-                'fecha_emision'    => $factura->fachora?->format('Y-m-d\TH:i:s.v'),
-                'motivo_anulacion' => $factura->facmotanul,
-                'fecha_anulacion'  => $factura->facfchanul?->format('Y-m-d\TH:i:s.v'),
+                'id'                      => $factura->facid,
+                'numero'                  => $factura->facnro,
+                'codigo_documento_sector' => (int) ($factura->facdocsec ?? Factura::SECTOR_COMPRA_VENTA),
+                'codigo_emision'          => (int) ($factura->facemision ?? Factura::EMISION_ONLINE),
+                'tipo_factura_documento'  => (int) ($factura->factipfac ?? Factura::TIPO_CON_CREDITO_FISCAL),
+                'cuf'                     => $factura->faccuf,
+                'cufd'                    => $factura->faccufd,
+                'hash_sha256'             => $factura->facxmlhash,
+                'codigo_cafc'             => $factura->faccafc,
+                'estado'                  => $factura->facest,
+                'siat_estado'             => $factura->facsiatest,
+                'codigo_recepcion'        => $factura->faccodrec,
+                'fecha_emision'           => $factura->fachora?->format('Y-m-d\TH:i:s.v'),
+                'motivo_anulacion'        => $factura->facmotanul,
+                'fecha_anulacion'         => $factura->facfchanul?->format('Y-m-d\TH:i:s.v'),
             ],
             'representacion_grafica' => $this->representacionGrafica($factura),
         ];
@@ -360,6 +371,8 @@ class FacturaController extends Controller
             'facturas.*.punto_venta.punto_venta'         => 'nullable|integer|min:0',
             'facturas.*.referencia_externa'              => 'nullable|string|max:100',
             'facturas.*.metodo_pago'                     => 'required|integer',
+            'facturas.*.codigo_documento_sector'         => 'nullable|integer|min:1',
+            'facturas.*.tipo_factura_documento'          => 'nullable|integer|in:1,2,3',
             'facturas.*.descuento_adicional'             => 'nullable|numeric|min:0',
             'facturas.*.moneda.codigo'                   => 'nullable|integer',
             'facturas.*.moneda.tipo_cambio'              => 'nullable|numeric|gt:0',
@@ -405,15 +418,17 @@ class FacturaController extends Controller
 
             try {
                 $factura = $this->emisionService->emitir($emisor, $pv, [
-                    'cliente'             => $item['cliente'],
-                    'detalle'             => $item['detalle'],
-                    'metodo_pago'         => $item['metodo_pago'],
-                    'descuento_adicional' => $item['descuento_adicional'] ?? 0,
-                    'moneda'              => $item['moneda'] ?? [],
-                    'monto_gift_card'     => $item['monto_gift_card'] ?? 0,
-                    'referencia_externa'  => $item['referencia_externa'] ?? null,
-                    'email'               => $item['cliente']['email'] ?? null,
-                    'sistema_origen'      => $sistemaOrigen,
+                    'cliente'                 => $item['cliente'],
+                    'detalle'                 => $item['detalle'],
+                    'metodo_pago'             => $item['metodo_pago'],
+                    'codigo_documento_sector' => $item['codigo_documento_sector'] ?? Factura::SECTOR_COMPRA_VENTA,
+                    'tipo_factura_documento'  => $item['tipo_factura_documento'] ?? Factura::TIPO_CON_CREDITO_FISCAL,
+                    'descuento_adicional'     => $item['descuento_adicional'] ?? 0,
+                    'moneda'                  => $item['moneda'] ?? [],
+                    'monto_gift_card'         => $item['monto_gift_card'] ?? 0,
+                    'referencia_externa'      => $item['referencia_externa'] ?? null,
+                    'email'                   => $item['cliente']['email'] ?? null,
+                    'sistema_origen'          => $sistemaOrigen,
                 ]);
 
                 match ($factura->facsiatest) {

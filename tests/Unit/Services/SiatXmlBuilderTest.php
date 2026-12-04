@@ -7,23 +7,18 @@ use App\Models\Factura;
 use App\Models\FacturaDetalle;
 use App\Models\Leyenda;
 use App\Services\SiatXmlBuilder;
+use Carbon\Carbon;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
 
-/**
- * Construye modelos EN MEMORIA (sin guardarlos, sin BD) y arma el XML.
- * Usa Tests\TestCase (no PHPUnit\Framework\TestCase puro) porque
- * SiatXmlBuilder llama a config(), que necesita la app de Laravel booteada.
- */
 class SiatXmlBuilderTest extends TestCase
 {
     use RefreshDatabase;
 
-
-    private function emisorDePrueba(): Emisor
+    private function emisorDePrueba(array $overrides = []): Emisor
     {
-        $emisor = new Emisor([
+        $emisor = new Emisor(array_merge([
             'eminit'    => '3327479013',
             'emirazsoc' => 'EMISOR DE PRUEBA',
             'emimun'    => 'La Paz',
@@ -34,7 +29,7 @@ class SiatXmlBuilderTest extends TestCase
             'emipdv'    => 0,
             'emimod'    => 2,
             'emiamb'    => 2,
-        ]);
+        ], $overrides));
         $emisor->emiid = 1;
 
         return $emisor;
@@ -46,6 +41,9 @@ class SiatXmlBuilderTest extends TestCase
             'facsuc'      => 0,
             'facpdv'      => 0,
             'facnro'      => 42,
+            'facdocsec'   => Factura::SECTOR_COMPRA_VENTA,
+            'facemision'  => Factura::EMISION_ONLINE,
+            'factipfac'   => Factura::TIPO_CON_CREDITO_FISCAL,
             'fachora'     => now(),
             'facnomrazon' => 'JUAN PEREZ',
             'facnumdoc'   => '123',
@@ -87,9 +85,6 @@ class SiatXmlBuilderTest extends TestCase
 
     public function test_el_xml_usa_la_sucursal_y_pdv_de_la_factura_no_del_emisor(): void
     {
-        // Emisor con dosificación (0,0), pero la factura pertenece a otro
-        // punto de venta (sucursal 1) — el XML debe reflejar el de la
-        // factura, no el del emisor (regresión del soporte multi-sucursal).
         $emisor  = $this->emisorDePrueba();
         $factura = $this->facturaDePrueba(['facsuc' => 1, 'facpdv' => 5]);
 
@@ -153,7 +148,6 @@ class SiatXmlBuilderTest extends TestCase
 
     public function test_sin_leyenda_en_el_catalogo_cae_al_texto_de_config(): void
     {
-        // Ninguna Leyenda sincronizada para esta actividad.
         $builder = new SiatXmlBuilder($this->facturaDePrueba(), $this->emisorDePrueba(), 'CUFD', 'CONTROL');
 
         $this->assertSame(config('siat.leyenda_defecto'), $builder->getLeyendaUsada());
@@ -161,20 +155,119 @@ class SiatXmlBuilderTest extends TestCase
 
     public function test_la_leyenda_se_mantiene_igual_entre_llamadas_a_buildxml(): void
     {
-        // Varias leyendas para la misma actividad (se elige al azar entre
-        // ellas) — pero una vez resuelta en el constructor, debe ser SIEMPRE
-        // la misma dentro de la misma instancia. Si no lo fuera, el hash
-        // SHA-256 calculado sobre buildXml() no coincidiría con el XML que
-        // getGzipArchive() vuelve a generar internamente.
         Leyenda::create(['leyactcod' => '620000', 'leydesc' => 'Leyenda A']);
         Leyenda::create(['leyactcod' => '620000', 'leydesc' => 'Leyenda B']);
         Leyenda::create(['leyactcod' => '620000', 'leydesc' => 'Leyenda C']);
 
         $builder = new SiatXmlBuilder($this->facturaDePrueba(), $this->emisorDePrueba(), 'CUFD', 'CONTROL');
 
-        $primeraLlamada  = $builder->buildXml();
-        $segundaLlamada  = $builder->buildXml();
+        $primeraLlamada = $builder->buildXml();
+        $segundaLlamada = $builder->buildXml();
 
         $this->assertSame($primeraLlamada, $segundaLlamada);
+    }
+
+    public function test_sector_1_compra_venta_genera_raiz_y_nodos_esperados(): void
+    {
+        $builder = new SiatXmlBuilder($this->facturaDePrueba(), $this->emisorDePrueba(), 'CUFD', 'CONTROL');
+        $xml = $builder->buildXml();
+
+        $this->assertStringContainsString('<facturaComputarizadaCompraVenta', $xml);
+        $this->assertStringContainsString('facturaComputarizadaCompraVenta.xsd', $xml);
+        $this->assertStringContainsString('<codigoDocumentoSector>1</codigoDocumentoSector>', $xml);
+        $this->assertStringContainsString('<numeroSerie xsi:nil="true"/>', $xml);
+        $this->assertStringContainsString('<numeroImei xsi:nil="true"/>', $xml);
+    }
+
+    public function test_sector_16_hoteles_genera_raiz_y_nodos_especificos(): void
+    {
+        $factura = $this->facturaDePrueba(['facdocsec' => Factura::SECTOR_HOTELES]);
+        $builder = new SiatXmlBuilder($factura, $this->emisorDePrueba(), 'CUFD', 'CONTROL');
+        $xml = $builder->buildXml();
+
+        $this->assertStringContainsString('<facturaComputarizadaHotel', $xml);
+        $this->assertStringContainsString('facturaComputarizadaHotel.xsd', $xml);
+        $this->assertStringContainsString('<codigoDocumentoSector>16</codigoDocumentoSector>', $xml);
+        $this->assertStringContainsString('<cantidadHuespedes', $xml);
+        $this->assertStringContainsString('<fechaIngresoHospedaje', $xml);
+        $this->assertStringContainsString('<codigoTipoHabitacion', $xml);
+        $this->assertStringContainsString('<detalleHuespedes', $xml);
+        $this->assertStringNotContainsString('<numeroSerie', $xml);
+        $this->assertStringNotContainsString('<numeroImei', $xml);
+    }
+
+    public function test_modalidad_electronica_usa_prefijo_factura_electronica(): void
+    {
+        $emisor  = $this->emisorDePrueba(['emimod' => 1]);
+        $factura = $this->facturaDePrueba(['facdocsec' => Factura::SECTOR_HOTELES]);
+
+        $builder = new SiatXmlBuilder($factura, $emisor, 'CUFD', 'CONTROL');
+        $xml = $builder->buildXml();
+
+        $this->assertStringContainsString('<facturaElectronicaHotel', $xml);
+        $this->assertStringContainsString('facturaElectronicaHotel.xsd', $xml);
+    }
+
+    public function test_el_cuf_cambia_segun_sector_emision_y_tipo_factura(): void
+    {
+        $fecha  = Carbon::parse('2026-12-04 12:00:00');
+        $emisor = $this->emisorDePrueba();
+
+        $cufBase = (new SiatXmlBuilder(
+            $this->facturaDePrueba(['fachora' => $fecha]),
+            $emisor,
+            'CUFD',
+            'CTRL1',
+            SiatXmlBuilder::EMISION_ONLINE
+        ))->generateCuf();
+
+        $cufSector16 = (new SiatXmlBuilder(
+            $this->facturaDePrueba(['fachora' => $fecha, 'facdocsec' => Factura::SECTOR_HOTELES]),
+            $emisor,
+            'CUFD',
+            'CTRL1',
+            SiatXmlBuilder::EMISION_ONLINE
+        ))->generateCuf();
+
+        $cufOffline = (new SiatXmlBuilder(
+            $this->facturaDePrueba(['fachora' => $fecha]),
+            $emisor,
+            'CUFD',
+            'CTRL1',
+            SiatXmlBuilder::EMISION_OFFLINE
+        ))->generateCuf();
+
+        $cufSinCredito = (new SiatXmlBuilder(
+            $this->facturaDePrueba(['fachora' => $fecha, 'factipfac' => Factura::TIPO_SIN_CREDITO_FISCAL]),
+            $emisor,
+            'CUFD',
+            'CTRL1',
+            SiatXmlBuilder::EMISION_ONLINE
+        ))->generateCuf();
+
+        $this->assertNotSame($cufBase, $cufSector16);
+        $this->assertNotSame($cufBase, $cufOffline);
+        $this->assertNotSame($cufBase, $cufSinCredito);
+    }
+
+    public function test_reutiliza_facleyenda_existente_al_reconstruir_en_offline(): void
+    {
+        Leyenda::create(['leyactcod' => '620000', 'leydesc' => 'Otra leyenda del catalogo']);
+
+        $factura = $this->facturaDePrueba([
+            'facleyenda' => 'Leyenda congelada en intento online',
+        ]);
+
+        $builder = new SiatXmlBuilder(
+            $factura,
+            $this->emisorDePrueba(),
+            'CUFD',
+            'CONTROL',
+            SiatXmlBuilder::EMISION_OFFLINE
+        );
+        $xml = $builder->buildXml();
+
+        $this->assertSame('Leyenda congelada en intento online', $builder->getLeyendaUsada());
+        $this->assertStringContainsString('<leyenda>Leyenda congelada en intento online</leyenda>', $xml);
     }
 }
