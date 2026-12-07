@@ -181,19 +181,53 @@ class SiatXmlBuilderTest extends TestCase
 
     public function test_sector_16_hoteles_genera_raiz_y_nodos_especificos(): void
     {
-        $factura = $this->facturaDePrueba(['facdocsec' => Factura::SECTOR_HOTELES]);
+        $factura = $this->facturaDePrueba([
+            'facdocsec'     => Factura::SECTOR_HOTELES,
+            'faccanthuesp'  => 2,
+            'faccanthab'    => 1,
+            'faccantmay'    => 2,
+            'faccantmen'    => 0,
+            'facfchingreso' => Carbon::parse('2026-12-07 14:30:00'),
+        ]);
+
+        $detalle = $factura->detalles->first();
+        $detalle->facdettipohab  = 1;
+        $detalle->facdetdethuesp = [
+            [
+                'nombreHuesped'           => 'Juan Perez',
+                'documentoIdentificacion' => '44864646',
+                'codigoPais'              => '1',
+            ],
+        ];
+
         $builder = new SiatXmlBuilder($factura, $this->emisorDePrueba(), 'CUFD', 'CONTROL');
         $xml = $builder->buildXml();
 
         $this->assertStringContainsString('<facturaComputarizadaHotel', $xml);
         $this->assertStringContainsString('facturaComputarizadaHotel.xsd', $xml);
         $this->assertStringContainsString('<codigoDocumentoSector>16</codigoDocumentoSector>', $xml);
-        $this->assertStringContainsString('<cantidadHuespedes', $xml);
-        $this->assertStringContainsString('<fechaIngresoHospedaje', $xml);
-        $this->assertStringContainsString('<codigoTipoHabitacion', $xml);
-        $this->assertStringContainsString('<detalleHuespedes', $xml);
+        $this->assertStringContainsString('<cantidadHuespedes>2</cantidadHuespedes>', $xml);
+        $this->assertStringContainsString('<cantidadHabitaciones>1</cantidadHabitaciones>', $xml);
+        $this->assertStringContainsString('<cantidadMayores>2</cantidadMayores>', $xml);
+        $this->assertStringContainsString('<cantidadMenores>0</cantidadMenores>', $xml);
+        $this->assertStringContainsString('<fechaIngresoHospedaje>2026-12-07T14:30:00.000</fechaIngresoHospedaje>', $xml);
+        $this->assertStringContainsString('<codigoTipoHabitacion>1</codigoTipoHabitacion>', $xml);
+        $this->assertStringContainsString(
+            '<detalleHuespedes>[{"nombreHuesped":"Juan Perez","documentoIdentificacion":"44864646","codigoPais":"1"}]</detalleHuespedes>',
+            $xml
+        );
         $this->assertStringNotContainsString('<numeroSerie', $xml);
         $this->assertStringNotContainsString('<numeroImei', $xml);
+
+        // Orden estricto del XSD en <detalle>: codigoProducto -> codigoTipoHabitacion -> descripcion -> subTotal -> detalleHuespedes
+        $posCodigoProd  = strpos($xml, '<codigoProducto>');
+        $posTipoHab     = strpos($xml, '<codigoTipoHabitacion>');
+        $posDescripcion = strpos($xml, '<descripcion>');
+        $posSubTotal    = strpos($xml, '<subTotal>');
+        $posHuespedes   = strpos($xml, '<detalleHuespedes>');
+
+        $this->assertTrue($posCodigoProd < $posTipoHab && $posTipoHab < $posDescripcion);
+        $this->assertTrue($posSubTotal < $posHuespedes);
     }
 
     public function test_modalidad_electronica_usa_prefijo_factura_electronica(): void

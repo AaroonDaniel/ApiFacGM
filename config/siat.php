@@ -35,6 +35,11 @@ return [
         22 => 'ServicioFacturacionTelecomunicaciones',
     ],
 
+    'sectores' => [
+        1  => \App\Services\Siat\Sectores\CompraVentaSector::class,
+        16 => \App\Services\Siat\Sectores\HotelesSector::class,
+    ],
+
     /*
     |--------------------------------------------------------------------------
     | Acceso al Panel de Configuración (/panel)

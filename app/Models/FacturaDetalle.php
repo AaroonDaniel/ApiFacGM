@@ -20,15 +20,19 @@ class FacturaDetalle extends Model
         'facdetunimed',
         'facdetprc',
         'facdetdscto',
-        'facdetsub'
+        'facdetsub',
+        'facdettipohab',
+        'facdetdethuesp',
     ];
 
     protected $casts = [
-        'facdetcnt' => 'decimal:2',
-        'facdetprc' => 'decimal:2',
-        'facdetdscto' => 'decimal:2',
-        'facdetsub' => 'decimal:2',
-        'facdetunimed' => 'integer'
+        'facdetcnt'      => 'decimal:2',
+        'facdetprc'      => 'decimal:2',
+        'facdetdscto'    => 'decimal:2',
+        'facdetsub'      => 'decimal:2',
+        'facdetunimed'   => 'integer',
+        'facdettipohab'  => 'integer',
+        'facdetdethuesp' => 'array',
     ];
 
     public function factura(): BelongsTo {

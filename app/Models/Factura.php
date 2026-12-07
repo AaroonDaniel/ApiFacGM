@@ -47,6 +47,11 @@ class Factura extends Model
         'facdocsec',
         'facemision',
         'factipfac',
+        'faccanthuesp',
+        'faccanthab',
+        'faccantmay',
+        'faccantmen',
+        'facfchingreso',
         'facfch',
         'fachora',
         'facnomrazon',
@@ -59,6 +64,7 @@ class Factura extends Model
         'facmonto',
         'facmontoiva',
         'facdesc',
+        'faccodexc',
         'faccodmon',
         'factipocambio',
         'facmontogiftcard',
@@ -71,6 +77,7 @@ class Factura extends Model
         'facxmlpath',
         'facmotanul',
         'facfchanul',
+        'facdatosextra'
     ];
 
     protected $casts = [
@@ -79,18 +86,25 @@ class Factura extends Model
         'facdocsec'        => 'integer',
         'facemision'       => 'integer',
         'factipfac'        => 'integer',
+        'faccanthuesp'     => 'integer',
+        'faccanthab'       => 'integer',
+        'faccantmay'       => 'integer',
+        'faccantmen'       => 'integer',
+        'facfchingreso'    => 'datetime',
         'facfch'           => 'date',
         'fachora'          => 'datetime',
         'facfchanul'       => 'datetime',
         'facmonto'         => 'decimal:2',
         'facmontoiva'      => 'decimal:2',
         'facdesc'          => 'decimal:2',
+        'faccodexc'        => 'integer',
         'faccodmon'        => 'integer',
         'factipocambio'    => 'decimal:5',
         'facmontogiftcard' => 'decimal:2',
         'factipodoc'       => 'integer',
         'facmetpag'        => 'integer',
         'facmotanul'       => 'integer',
+        'facdatosextra'    => 'array'
     ];
 
     public function emisor(): BelongsTo

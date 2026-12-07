@@ -27,58 +27,20 @@ class FacturaController extends Controller
      */
     public function store(Request $request): JsonResponse
     {
-        // 1. Validar la estructura del JSON entrante.
-        $datos = $request->validate([
-            'emisor_nit'                      => 'required|string',
-            'punto_venta.sucursal'            => 'nullable|integer|min:0',
-            'punto_venta.punto_venta'         => 'nullable|integer|min:0',
-            'referencia_externa'              => 'nullable|string|max:100',
-            'metodo_pago'                     => 'required|integer',
-            'codigo_documento_sector'         => 'nullable|integer|min:1',
-            'tipo_factura_documento'          => 'nullable|integer|in:1,2,3',
-            'descuento_adicional'             => 'nullable|numeric|min:0',
-            'moneda.codigo'                   => 'nullable|integer',
-            'moneda.tipo_cambio'              => 'nullable|numeric|gt:0',
-            'monto_gift_card'                 => 'nullable|numeric|min:0',
-            'cliente'                         => 'required|array',
-            'cliente.nombre_razon_social'     => 'required|string|max:255',
-            'cliente.tipo_documento'          => 'required|integer',
-            'cliente.numero_documento'        => 'required|string|max:30',
-            'cliente.complemento'             => 'nullable|string|max:5',
-            'cliente.email'                   => 'nullable|email|max:255',
-            'detalle'                         => 'required|array|min:1',
-            'detalle.*.actividad_economica'   => 'required|string',
-            'detalle.*.codigo_producto_sin'   => 'required|string',
-            'detalle.*.codigo_producto'       => 'required|string',
-            'detalle.*.descripcion'           => 'required|string|max:255',
-            'detalle.*.cantidad'              => 'required|numeric|min:0',
-            'detalle.*.unidad_medida'         => 'required|integer',
-            'detalle.*.precio_unitario'       => 'required|numeric|min:0',
-            'detalle.*.descuento'             => 'nullable|numeric|min:0',
-        ]);
+        $datos = $request->validate($this->reglasComunes());
 
-        // 2. Resolver emisor + punto de venta.
         $resuelto = $this->resolverEmisorYPuntoVenta($request, $datos['emisor_nit'], $datos['punto_venta'] ?? null);
         if ($resuelto instanceof JsonResponse) {
             return $resuelto;
         }
         [$emisor, $pv] = $resuelto;
 
-        // 3. Delegar la emisión al servicio.
         try {
-            $factura = $this->emisionService->emitir($emisor, $pv, [
-                'cliente'                 => $datos['cliente'],
-                'detalle'                 => $datos['detalle'],
-                'metodo_pago'             => $datos['metodo_pago'],
-                'codigo_documento_sector' => $datos['codigo_documento_sector'] ?? Factura::SECTOR_COMPRA_VENTA,
-                'tipo_factura_documento'  => $datos['tipo_factura_documento'] ?? Factura::TIPO_CON_CREDITO_FISCAL,
-                'descuento_adicional'     => $datos['descuento_adicional'] ?? 0,
-                'moneda'                  => $datos['moneda'] ?? [],
-                'monto_gift_card'         => $datos['monto_gift_card'] ?? 0,
-                'referencia_externa'      => $datos['referencia_externa'] ?? null,
-                'email'                   => $datos['cliente']['email'] ?? null,
-                'sistema_origen'          => $request->attributes->get('sistemaCliente')->siscod,
-            ]);
+            $factura = $this->emisionService->emitir(
+                $emisor,
+                $pv,
+                $this->extraerDatosEmision($datos, $request->attributes->get('sistemaCliente')->siscod)
+            );
         } catch (Throwable $e) {
             return response()->json([
                 'exito' => false,
@@ -86,7 +48,6 @@ class FacturaController extends Controller
             ], 422);
         }
 
-        // 4. Responder según el estado final (201/200/422 — recién creada).
         $codigo = match ($factura->facsiatest) {
             Factura::SIAT_ACEPTADA  => 201,
             Factura::SIAT_OFFLINE   => 200,
@@ -98,47 +59,15 @@ class FacturaController extends Controller
     }
 
     /**
-     * POST /api/facturas/cafc — registrar una factura CAFC: transcripción
-     * de un talón físico preimpreso, usado cuando una contingencia superó
-     * las 72h de extensión offline del CUFD (ver
-     * EventosSignificativo::excedioLimiteOffline()). A diferencia de
-     * store(), numero_factura y codigo_cafc son obligatorios y explícitos
-     * — el número ya viene impreso en el papel, no sale de la secuencia
-     * digital normal del punto de venta.
+     * POST /api/facturas/cafc — registrar una factura CAFC.
      */
     public function cafc(Request $request): JsonResponse
     {
-        $datos = $request->validate([
-            'emisor_nit'                      => 'required|string',
-            'punto_venta.sucursal'            => 'nullable|integer|min:0',
-            'punto_venta.punto_venta'         => 'nullable|integer|min:0',
-            'numero_factura'                  => 'required|integer|min:1',
-            'codigo_cafc'                     => 'required|string|max:50',
-            'fecha_emision'                   => 'required|date|before_or_equal:now',
-            'referencia_externa'              => 'nullable|string|max:100',
-            'metodo_pago'                     => 'required|integer',
-            'codigo_documento_sector'         => 'nullable|integer|min:1',
-            'tipo_factura_documento'          => 'nullable|integer|in:1,2,3',
-            'descuento_adicional'             => 'nullable|numeric|min:0',
-            'moneda.codigo'                   => 'nullable|integer',
-            'moneda.tipo_cambio'              => 'nullable|numeric|gt:0',
-            'monto_gift_card'                 => 'nullable|numeric|min:0',
-            'cliente'                         => 'required|array',
-            'cliente.nombre_razon_social'     => 'required|string|max:255',
-            'cliente.tipo_documento'          => 'required|integer',
-            'cliente.numero_documento'        => 'required|string|max:30',
-            'cliente.complemento'             => 'nullable|string|max:5',
-            'cliente.email'                   => 'nullable|email|max:255',
-            'detalle'                         => 'required|array|min:1',
-            'detalle.*.actividad_economica'   => 'required|string',
-            'detalle.*.codigo_producto_sin'   => 'required|string',
-            'detalle.*.codigo_producto'       => 'required|string',
-            'detalle.*.descripcion'           => 'required|string|max:255',
-            'detalle.*.cantidad'              => 'required|numeric|min:0',
-            'detalle.*.unidad_medida'         => 'required|integer',
-            'detalle.*.precio_unitario'       => 'required|numeric|min:0',
-            'detalle.*.descuento'             => 'nullable|numeric|min:0',
-        ]);
+        $datos = $request->validate(array_merge([
+            'numero_factura' => 'required|integer|min:1',
+            'codigo_cafc'    => 'required|string|max:50',
+            'fecha_emision'  => 'required|date|before_or_equal:now',
+        ], $this->reglasComunes()));
 
         $resuelto = $this->resolverEmisorYPuntoVenta($request, $datos['emisor_nit'], $datos['punto_venta'] ?? null);
         if ($resuelto instanceof JsonResponse) {
@@ -147,22 +76,16 @@ class FacturaController extends Controller
         [$emisor, $pv] = $resuelto;
 
         try {
-            $factura = $this->emisionService->emitirCafc($emisor, $pv, [
-                'cliente'                 => $datos['cliente'],
-                'detalle'                 => $datos['detalle'],
-                'metodo_pago'             => $datos['metodo_pago'],
-                'codigo_documento_sector' => $datos['codigo_documento_sector'] ?? Factura::SECTOR_COMPRA_VENTA,
-                'tipo_factura_documento'  => $datos['tipo_factura_documento'] ?? Factura::TIPO_CON_CREDITO_FISCAL,
-                'descuento_adicional'     => $datos['descuento_adicional'] ?? 0,
-                'moneda'                  => $datos['moneda'] ?? [],
-                'monto_gift_card'         => $datos['monto_gift_card'] ?? 0,
-                'referencia_externa'      => $datos['referencia_externa'] ?? null,
-                'email'                   => $datos['cliente']['email'] ?? null,
-                'sistema_origen'          => $request->attributes->get('sistemaCliente')->siscod,
-                'numero_factura'          => $datos['numero_factura'],
-                'codigo_cafc'             => $datos['codigo_cafc'],
-                'fecha_emision'           => Carbon::parse($datos['fecha_emision']),
-            ]);
+            $payloadEmision = array_merge(
+                $this->extraerDatosEmision($datos, $request->attributes->get('sistemaCliente')->siscod),
+                [
+                    'numero_factura' => $datos['numero_factura'],
+                    'codigo_cafc'    => $datos['codigo_cafc'],
+                    'fecha_emision'  => Carbon::parse($datos['fecha_emision']),
+                ]
+            );
+
+            $factura = $this->emisionService->emitirCafc($emisor, $pv, $payloadEmision);
         } catch (Throwable $e) {
             return response()->json([
                 'exito' => false,
@@ -181,10 +104,6 @@ class FacturaController extends Controller
 
     /**
      * GET /api/facturas/{factura} — consultar una factura.
-     *
-     * Siempre responde 200: se trata de una lectura, no de un intento de
-     * emisión, así que el estado SIAT de la factura no debe alterar el
-     * código HTTP.
      */
     public function show(Request $request, Factura $factura): JsonResponse
     {
@@ -227,8 +146,7 @@ class FacturaController extends Controller
     }
 
     /**
-     * POST /api/facturas/{factura}/revertir-anulacion — revertir una
-     * anulación hecha por error.
+     * POST /api/facturas/{factura}/revertir-anulacion — revertir una anulación.
      */
     public function revertirAnulacion(Request $request, Factura $factura): JsonResponse
     {
@@ -252,10 +170,7 @@ class FacturaController extends Controller
     }
 
     /**
-     * GET /api/facturas/{factura}/estado-siat — le pregunta al SIAT en
-     * tiempo real cuál es el estado oficial de la factura en sus
-     * servidores (VÁLIDA, ANULADA, o NO EXISTE), en vez de confiar solo en
-     * el estado que guardamos localmente al momento de la emisión.
+     * GET /api/facturas/{factura}/estado-siat — consultar estado oficial ante el SIAT.
      */
     public function verificarEstado(Request $request, Factura $factura): JsonResponse
     {
@@ -302,7 +217,7 @@ class FacturaController extends Controller
         }
 
         return response()->json([
-            'exito' => true,
+            'exito'   => true,
             'factura' => [
                 'id'  => $factura->facid,
                 'cuf' => $factura->faccuf,
@@ -313,86 +228,14 @@ class FacturaController extends Controller
     }
 
     /**
-     * Arma el cuerpo JSON con el estado de la factura.
-     */
-    private function payload(Factura $factura): array
-    {
-        return [
-            'exito'   => in_array($factura->facsiatest, [Factura::SIAT_ACEPTADA, Factura::SIAT_OFFLINE]),
-            'factura' => [
-                'id'                      => $factura->facid,
-                'numero'                  => $factura->facnro,
-                'codigo_documento_sector' => (int) ($factura->facdocsec ?? Factura::SECTOR_COMPRA_VENTA),
-                'codigo_emision'          => (int) ($factura->facemision ?? Factura::EMISION_ONLINE),
-                'tipo_factura_documento'  => (int) ($factura->factipfac ?? Factura::TIPO_CON_CREDITO_FISCAL),
-                'cuf'                     => $factura->faccuf,
-                'cufd'                    => $factura->faccufd,
-                'hash_sha256'             => $factura->facxmlhash,
-                'codigo_cafc'             => $factura->faccafc,
-                'estado'                  => $factura->facest,
-                'siat_estado'             => $factura->facsiatest,
-                'codigo_recepcion'        => $factura->faccodrec,
-                'fecha_emision'           => $factura->fachora?->format('Y-m-d\TH:i:s.v'),
-                'motivo_anulacion'        => $factura->facmotanul,
-                'fecha_anulacion'         => $factura->facfchanul?->format('Y-m-d\TH:i:s.v'),
-            ],
-            'representacion_grafica' => $this->representacionGrafica($factura),
-        ];
-    }
-
-    /**
-     * Datos que el sistema cliente necesita para renderizar la factura
-     * (QR + leyendas) sin tener que calcular nada por su cuenta. Sin CUF
-     * (rechazada, pendiente, error) todavía no hay nada que representar.
-     * Lógica en Factura::qrUrl()/leyendas() — compartida con el correo
-     * automático al comprador (ver App\Mail\FacturaAceptadaMail).
-     */
-    private function representacionGrafica(Factura $factura): ?array
-    {
-        if (!$factura->faccuf) {
-            return null;
-        }
-
-        return [
-            'qr_url'   => $factura->qrUrl(),
-            'leyendas' => $factura->leyendas(),
-        ];
-    }
-
-    /**
      * POST /api/facturas/lote — emitir varias facturas en una sola petición.
      */
     public function lote(Request $request): JsonResponse
     {
-        $datos = $request->validate([
-            'facturas'                                   => 'required|array|min:1|max:50',
-            'facturas.*.emisor_nit'                      => 'required|string',
-            'facturas.*.punto_venta.sucursal'            => 'nullable|integer|min:0',
-            'facturas.*.punto_venta.punto_venta'         => 'nullable|integer|min:0',
-            'facturas.*.referencia_externa'              => 'nullable|string|max:100',
-            'facturas.*.metodo_pago'                     => 'required|integer',
-            'facturas.*.codigo_documento_sector'         => 'nullable|integer|min:1',
-            'facturas.*.tipo_factura_documento'          => 'nullable|integer|in:1,2,3',
-            'facturas.*.descuento_adicional'             => 'nullable|numeric|min:0',
-            'facturas.*.moneda.codigo'                   => 'nullable|integer',
-            'facturas.*.moneda.tipo_cambio'              => 'nullable|numeric|gt:0',
-            'facturas.*.monto_gift_card'                 => 'nullable|numeric|min:0',
-            'facturas.*.cliente'                         => 'required|array',
-            'facturas.*.cliente.nombre_razon_social'     => 'required|string|max:255',
-            'facturas.*.cliente.tipo_documento'          => 'required|integer',
-            'facturas.*.cliente.numero_documento'        => 'required|string|max:30',
-            'facturas.*.cliente.complemento'             => 'nullable|string|max:5',
-            'facturas.*.cliente.email'                   => 'nullable|email|max:255',
-            'facturas.*.detalle'                         => 'required|array|min:1',
-            'facturas.*.detalle.*.actividad_economica'   => 'required|string',
-            'facturas.*.detalle.*.codigo_producto_sin'   => 'required|string',
-            'facturas.*.detalle.*.codigo_producto'       => 'required|string',
-            'facturas.*.detalle.*.descripcion'           => 'required|string|max:255',
-            'facturas.*.detalle.*.cantidad'              => 'required|numeric|min:0',
-            'facturas.*.detalle.*.unidad_medida'         => 'required|integer',
-            'facturas.*.detalle.*.precio_unitario'       => 'required|numeric|min:0',
-            'facturas.*.detalle.*.descuento'             => 'nullable|numeric|min:0',
-        ]);
+        $datos = $request->validate(array_merge(
+            ['facturas' => 'required|array|min:1|max:50'],
+            $this->reglasComunes('facturas.*.')
+        ));
 
         $sistemaOrigen = $request->attributes->get('sistemaCliente')->siscod;
         $resultados    = [];
@@ -417,19 +260,11 @@ class FacturaController extends Controller
             [$emisor, $pv] = $resuelto;
 
             try {
-                $factura = $this->emisionService->emitir($emisor, $pv, [
-                    'cliente'                 => $item['cliente'],
-                    'detalle'                 => $item['detalle'],
-                    'metodo_pago'             => $item['metodo_pago'],
-                    'codigo_documento_sector' => $item['codigo_documento_sector'] ?? Factura::SECTOR_COMPRA_VENTA,
-                    'tipo_factura_documento'  => $item['tipo_factura_documento'] ?? Factura::TIPO_CON_CREDITO_FISCAL,
-                    'descuento_adicional'     => $item['descuento_adicional'] ?? 0,
-                    'moneda'                  => $item['moneda'] ?? [],
-                    'monto_gift_card'         => $item['monto_gift_card'] ?? 0,
-                    'referencia_externa'      => $item['referencia_externa'] ?? null,
-                    'email'                   => $item['cliente']['email'] ?? null,
-                    'sistema_origen'          => $sistemaOrigen,
-                ]);
+                $factura = $this->emisionService->emitir(
+                    $emisor,
+                    $pv,
+                    $this->extraerDatosEmision($item, $sistemaOrigen)
+                );
 
                 match ($factura->facsiatest) {
                     Factura::SIAT_ACEPTADA  => $aceptadas++,
@@ -453,7 +288,7 @@ class FacturaController extends Controller
             }
         }
 
-        $total = count($datos['facturas']);
+        $total      = count($datos['facturas']);
         $codigoHttp = ($aceptadas + $offline) > 0 ? 200 : 422;
 
         return response()->json([
@@ -467,5 +302,136 @@ class FacturaController extends Controller
             ],
             'resultados' => $resultados,
         ], $codigoHttp);
+    }
+
+    /**
+     * Reglas de validación compartidas por store(), cafc() y lote().
+     */
+    private function reglasComunes(string $prefijo = ''): array
+    {
+        return [
+            "{$prefijo}emisor_nit"                                         => 'required|string',
+            "{$prefijo}punto_venta.sucursal"                               => 'nullable|integer|min:0',
+            "{$prefijo}punto_venta.punto_venta"                            => 'nullable|integer|min:0',
+            "{$prefijo}referencia_externa"                                 => 'nullable|string|max:100',
+            "{$prefijo}metodo_pago"                                        => 'required|integer',
+            "{$prefijo}numero_tarjeta"                                     => ['nullable', 'string', 'regex:/^\d{4}0{8}\d{4}$/'],
+            "{$prefijo}codigo_documento_sector"                            => 'nullable|integer|min:1',
+            "{$prefijo}tipo_factura_documento"                             => 'nullable|integer|in:1,2,3',
+            "{$prefijo}codigo_excepcion"                                   => 'nullable|integer|in:0,1',
+            "{$prefijo}descuento_adicional"                                => 'nullable|numeric|min:0',
+            "{$prefijo}moneda.codigo"                                      => 'nullable|integer',
+            "{$prefijo}moneda.tipo_cambio"                                 => 'nullable|numeric|gt:0',
+            "{$prefijo}monto_gift_card"                                    => 'nullable|numeric|min:0',
+            // Campos específicos de cabecera para Sector 16 (Hoteles)
+            "{$prefijo}cantidad_huespedes"                                 => 'nullable|integer|min:0',
+            "{$prefijo}cantidad_habitaciones"                              => 'nullable|integer|min:0',
+            "{$prefijo}cantidad_mayores"                                   => 'nullable|integer|min:0',
+            "{$prefijo}cantidad_menores"                                   => 'nullable|integer|min:0',
+            "{$prefijo}fecha_ingreso_hospedaje"                            => 'nullable|date',
+            // Comprador
+            "{$prefijo}cliente"                                            => 'required|array',
+            "{$prefijo}cliente.nombre_razon_social"                        => 'required|string|max:255',
+            "{$prefijo}cliente.tipo_documento"                             => 'required|integer',
+            "{$prefijo}cliente.numero_documento"                           => 'required|string|max:30',
+            "{$prefijo}cliente.complemento"                                => 'nullable|string|max:5',
+            "{$prefijo}cliente.email"                                      => 'nullable|email|max:255',
+            // Detalle
+            "{$prefijo}detalle"                                            => 'required|array|min:1',
+            "{$prefijo}detalle.*.actividad_economica"                      => 'required|string',
+            "{$prefijo}detalle.*.codigo_producto_sin"                      => 'required|string',
+            "{$prefijo}detalle.*.codigo_producto"                          => 'required|string',
+            "{$prefijo}detalle.*.codigo_tipo_habitacion"                   => 'nullable|integer|min:1',
+            "{$prefijo}detalle.*.descripcion"                              => 'required|string|max:255',
+            "{$prefijo}detalle.*.cantidad"                                 => 'required|numeric|min:0',
+            "{$prefijo}detalle.*.unidad_medida"                            => 'required|integer',
+            "{$prefijo}detalle.*.precio_unitario"                          => 'required|numeric|min:0',
+            "{$prefijo}detalle.*.descuento"                                => 'nullable|numeric|min:0',
+            "{$prefijo}detalle.*.detalle_huespedes"                        => 'nullable|array',
+            "{$prefijo}detalle.*.detalle_huespedes.*.nombreHuesped"        => 'required|string|max:150',
+            "{$prefijo}detalle.*.detalle_huespedes.*.documentoIdentificacion" => 'required|string|max:30',
+            "{$prefijo}detalle.*.detalle_huespedes.*.codigoPais"           => 'required|string|max:10',
+        ];
+    }
+
+    /**
+     * Normaliza el payload validado antes de enviarlo a EmisionService.
+     */
+    private function extraerDatosEmision(array $datos, string $sistemaOrigen): array
+    {
+        return [
+            'cliente'                 => $datos['cliente'],
+            'detalle'                 => $datos['detalle'],
+            'metodo_pago'             => $datos['metodo_pago'],
+            'numero_tarjeta'          => $datos['numero_tarjeta'] ?? null,
+            'codigo_documento_sector' => $datos['codigo_documento_sector'] ?? Factura::SECTOR_COMPRA_VENTA,
+            'tipo_factura_documento'  => $datos['tipo_factura_documento'] ?? Factura::TIPO_CON_CREDITO_FISCAL,
+            'codigo_excepcion'        => $datos['codigo_excepcion'] ?? 0,
+            'descuento_adicional'     => $datos['descuento_adicional'] ?? 0,
+            'moneda'                  => $datos['moneda'] ?? [],
+            'monto_gift_card'         => $datos['monto_gift_card'] ?? 0,
+            'cantidad_huespedes'      => $datos['cantidad_huespedes'] ?? null,
+            'cantidad_habitaciones'   => $datos['cantidad_habitaciones'] ?? null,
+            'cantidad_mayores'        => $datos['cantidad_mayores'] ?? null,
+            'cantidad_menores'        => $datos['cantidad_menores'] ?? null,
+            'fecha_ingreso_hospedaje' => isset($datos['fecha_ingreso_hospedaje'])
+                ? Carbon::parse($datos['fecha_ingreso_hospedaje'])
+                : null,
+            'referencia_externa'      => $datos['referencia_externa'] ?? null,
+            'email'                   => $datos['cliente']['email'] ?? null,
+            'sistema_origen'          => $sistemaOrigen,
+        ];
+    }
+
+    /**
+     * Arma el cuerpo JSON con el estado de la factura.
+     */
+    private function payload(Factura $factura): array
+    {
+        $datosFactura = [
+            'id'                      => $factura->facid,
+            'numero'                  => $factura->facnro,
+            'codigo_documento_sector' => (int) ($factura->facdocsec ?? Factura::SECTOR_COMPRA_VENTA),
+            'codigo_emision'          => (int) ($factura->facemision ?? Factura::EMISION_ONLINE),
+            'tipo_factura_documento'  => (int) ($factura->factipfac ?? Factura::TIPO_CON_CREDITO_FISCAL),
+            'cuf'                     => $factura->faccuf,
+            'cufd'                    => $factura->faccufd,
+            'hash_sha256'             => $factura->facxmlhash,
+            'codigo_cafc'             => $factura->faccafc,
+            'estado'                  => $factura->facest,
+            'siat_estado'             => $factura->facsiatest,
+            'codigo_recepcion'        => $factura->faccodrec,
+            'fecha_emision'           => $factura->fachora?->format('Y-m-d\TH:i:s.v'),
+            'motivo_anulacion'        => $factura->facmotanul,
+            'fecha_anulacion'         => $factura->facfchanul?->format('Y-m-d\TH:i:s.v'),
+        ];
+
+        if ((int) $factura->facdocsec === Factura::SECTOR_HOTELES) {
+            $datosFactura['hospedaje'] = [
+                'cantidad_huespedes'      => $factura->faccanthuesp,
+                'cantidad_habitaciones'   => $factura->faccanthab,
+                'cantidad_mayores'        => $factura->faccantmay,
+                'cantidad_menores'        => $factura->faccantmen,
+                'fecha_ingreso_hospedaje' => $factura->facfchingreso?->format('Y-m-d\TH:i:s.v'),
+            ];
+        }
+
+        return [
+            'exito'                  => in_array($factura->facsiatest, [Factura::SIAT_ACEPTADA, Factura::SIAT_OFFLINE]),
+            'factura'                => $datosFactura,
+            'representacion_grafica' => $this->representacionGrafica($factura),
+        ];
+    }
+
+    private function representacionGrafica(Factura $factura): ?array
+    {
+        if (!$factura->faccuf) {
+            return null;
+        }
+
+        return [
+            'qr_url'   => $factura->qrUrl(),
+            'leyendas' => $factura->leyendas(),
+        ];
     }
 }

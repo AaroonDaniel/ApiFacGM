@@ -5,19 +5,14 @@ namespace App\Services;
 use App\Models\Emisor;
 use App\Models\Factura;
 use App\Models\Leyenda;
+use App\Services\Siat\Sectores\SectorRegistry;
+use App\Services\Siat\Sectores\SectorStrategyInterface;
 use Carbon\Carbon;
 use Carbon\CarbonInterface;
 use DOMDocument;
 use DOMElement;
 use Exception;
 
-/**
- * SiatXmlBuilder
- *
- * Construye el XML de la Factura (Computarizada o Electrónica en Línea)
- * de forma dinámica según el código de documento sector (ej. Sector 1
- * Compra-Venta, Sector 16 Hoteles) y la modalidad del emisor.
- */
 class SiatXmlBuilder
 {
     public const EMISION_ONLINE  = 1;
@@ -26,22 +21,15 @@ class SiatXmlBuilder
 
     protected Factura $factura;
     protected Emisor $emisor;
-    protected string $controlCode;    // codigoControl del CUFD
-    protected string $cufdCode;       // el CUFD en sí (para el nodo <cufd>)
+    protected string $controlCode;
+    protected string $cufdCode;
     protected CarbonInterface $issuedAt;
     protected DOMDocument $xmlDocument;
     protected int $emissionType;
     protected ?string $cafc;
     protected string $leyenda;
+    protected SectorStrategyInterface $sectorStrategy;
 
-    /**
-     * @param Factura  $factura      Factura ya persistida con sus detalles.
-     * @param Emisor   $emisor       Emisor dueño (NIT y datos fiscales).
-     * @param string   $cufdCode     Código CUFD vigente.
-     * @param string   $controlCode  codigoControl del CUFD.
-     * @param ?int     $emissionType EMISION_ONLINE | EMISION_OFFLINE | EMISION_MASIVA (null usa factura->facemision).
-     * @param ?string  $cafc         Código CAFC si es una factura manual transcrita; null para todo lo demás.
-     */
     public function __construct(
         Factura $factura,
         Emisor $emisor,
@@ -50,32 +38,26 @@ class SiatXmlBuilder
         ?int $emissionType = null,
         ?string $cafc = null
     ) {
-        $this->factura      = $factura;
-        $this->emisor       = $emisor;
-        $this->cufdCode     = $cufdCode;
-        $this->controlCode  = $controlCode;
-        $this->emissionType = $this->normalizeEmissionType(
+        $this->factura        = $factura;
+        $this->emisor         = $emisor;
+        $this->cufdCode       = $cufdCode;
+        $this->controlCode    = $controlCode;
+        $this->emissionType   = $this->normalizeEmissionType(
             $emissionType ?? (int) ($factura->facemision ?? self::EMISION_ONLINE)
         );
-        $this->cafc         = $cafc;
+        $this->cafc           = $cafc;
+        $this->sectorStrategy = SectorRegistry::resolver($this->resolverSector());
 
-        // Fecha/hora real de la factura. Un solo instante para CUF, fechaEmision y fechaEnvio.
         $this->issuedAt = $factura->fachora
             ? Carbon::parse($factura->fachora)
             : Carbon::now();
 
-        // Se resuelve una sola vez acá para mantener consistencia entre XML, hash SHA-256 y GZIP.
         $this->leyenda = $this->resolverLeyenda();
 
         $this->xmlDocument = new DOMDocument('1.0', 'UTF-8');
         $this->xmlDocument->formatOutput = true;
     }
 
-    /**
-     * Si la factura ya tiene una leyenda persistida (p. ej. al reconstruir
-     * el XML en modo offline), se reutiliza para no romper consistencia.
-     * Caso contrario se elige al azar del catálogo sincronizado.
-     */
     private function resolverLeyenda(): string
     {
         if (!empty($this->factura->facleyenda)) {
@@ -94,11 +76,6 @@ class SiatXmlBuilder
         );
     }
 
-    /**
-     * La leyenda que efectivamente quedó en el XML — EmisionService la
-     * persiste en facturas.facleyenda para que la representación gráfica
-     * muestre exactamente la misma.
-     */
     public function getLeyendaUsada(): string
     {
         return $this->leyenda;
@@ -123,23 +100,13 @@ class SiatXmlBuilder
         return (int) ($this->factura->factipfac ?? Factura::TIPO_CON_CREDITO_FISCAL);
     }
 
-    /**
-     * Resuelve el nombre del nodo raíz y del esquema XSD según la modalidad
-     * del emisor (1 = Electrónica, 2 = Computarizada) y el sector de la factura.
-     */
     protected function resolverNombreDocumento(): string
     {
         $prefijo = (int) $this->emisor->emimod === 1
             ? 'facturaElectronica'
             : 'facturaComputarizada';
 
-        $sufijo = match ($this->resolverSector()) {
-            Factura::SECTOR_COMPRA_VENTA => 'CompraVenta',
-            Factura::SECTOR_HOTELES      => 'Hotel',
-            default                      => 'CompraVenta',
-        };
-
-        return $prefijo . $sufijo;
+        return $prefijo . $this->sectorStrategy->sufijoXml();
     }
 
     // =========================================================
@@ -191,10 +158,6 @@ class SiatXmlBuilder
         return $this->xmlDocument->saveXML();
     }
 
-    /**
-     * Valida el XML contra el XSD oficial del SIAT solo si el archivo existe
-     * en storage/siat/{nombreDocumento}.xsd.
-     */
     protected function validarContraXsd(?string $nombreDocumento = null): void
     {
         $nombreDocumento ??= $this->resolverNombreDocumento();
@@ -218,28 +181,24 @@ class SiatXmlBuilder
         libxml_clear_errors();
     }
 
-    /**
-     * Nodo <cabecera>. Orden estricto según XSD.
-     */
     protected function buildHeader(): DOMElement
     {
         $header = $this->xmlDocument->createElement('cabecera');
-        $e = $this->emisor;
-        $f = $this->factura;
+        $e      = $this->emisor;
+        $f      = $this->factura;
         $sector = $this->resolverSector();
 
-        // --- Emisor (de la tabla emisores) ---
+        // --- Emisor ---
         $this->appendText($header, 'nitEmisor', (string) $e->eminit);
         $this->appendText($header, 'razonSocialEmisor', $e->emirazsoc);
         $this->appendText($header, 'municipio', $e->emimun);
-        $this->appendText($header, 'telefono', (string) ($e->emitel ?? ''));
+        $this->appendOptionalText($header, 'telefono', $e->emitel ?? null);
         $this->appendText($header, 'numeroFactura', (string) $f->facnro);
         $this->appendText($header, 'cuf', $this->generateCuf());
         $this->appendText($header, 'cufd', $this->cufdCode);
         $this->appendText($header, 'codigoSucursal', (string) $f->facsuc);
         $this->appendText($header, 'direccion', $e->emidir);
 
-        // Punto de venta: nil si es 0 (casa matriz).
         if ((int) $f->facpdv === 0) {
             $this->appendNil($header, 'codigoPuntoVenta');
         } else {
@@ -248,24 +207,15 @@ class SiatXmlBuilder
 
         $this->appendText($header, 'fechaEmision', $this->issuedAt->format('Y-m-d\TH:i:s.v'));
 
-        // --- Comprador (de la factura, congelado) ---
+        // --- Comprador ---
         $this->appendText($header, 'nombreRazonSocial', $f->facnomrazon);
         $this->appendText($header, 'codigoTipoDocumentoIdentidad', (string) $f->factipodoc);
         $this->appendText($header, 'numeroDocumento', $f->facnumdoc);
-
-        if (!empty($f->faccompl)) {
-            $this->appendText($header, 'complemento', $f->faccompl);
-        } else {
-            $this->appendNil($header, 'complemento');
-        }
-
-        // codigoCliente = documento del comprador (confirmado con facturas reales).
+        $this->appendOptionalText($header, 'complemento', $f->faccompl ?? null);
         $this->appendText($header, 'codigoCliente', $f->facnumdoc);
 
-        // --- Campos específicos de Sector 16 (Hoteles) ---
-        if ($sector === Factura::SECTOR_HOTELES) {
-            $this->appendCabeceraHotel($header, $f);
-        }
+        // --- Extensión dinámica de cabecera según el sector ---
+        $this->sectorStrategy->agregarNodosCabecera($this, $header, $f);
 
         // --- Pago ---
         $this->appendText($header, 'codigoMetodoPago', (string) $f->facmetpag);
@@ -295,7 +245,7 @@ class SiatXmlBuilder
         }
 
         $this->appendText($header, 'descuentoAdicional', $this->money($f->facdesc ?? 0));
-        $this->appendText($header, 'codigoExcepcion', '0');
+        $this->appendText($header, 'codigoExcepcion', (string) ($f->faccodexc ?? 0));
 
         if ($this->cafc !== null) {
             $this->appendText($header, 'cafc', $this->cafc);
@@ -304,37 +254,23 @@ class SiatXmlBuilder
         }
 
         $this->appendText($header, 'leyenda', $this->leyenda);
-
-        // Usuario: por ahora la razón social del emisor (la pasarela no tiene operadores aún).
         $this->appendText($header, 'usuario', $e->emirazsoc);
         $this->appendText($header, 'codigoDocumentoSector', (string) $sector);
 
         return $header;
     }
 
-    protected function appendCabeceraHotel(DOMElement $header, Factura $f): void
-    {
-        $this->appendOptionalText($header, 'cantidadHuespedes', $f->faccanthuesp ?? null);
-        $this->appendOptionalText($header, 'cantidadHabitaciones', $f->faccanthab ?? null);
-        $this->appendOptionalText($header, 'cantidadMayores', $f->faccantmay ?? null);
-        $this->appendOptionalText($header, 'cantidadMenores', $f->faccantmen ?? null);
-
-        if (!empty($f->facfchingreso)) {
-            $fechaIngreso = Carbon::parse($f->facfchingreso)->format('Y-m-d\TH:i:s.v');
-            $this->appendText($header, 'fechaIngresoHospedaje', $fechaIngreso);
-        } else {
-            $this->appendNil($header, 'fechaIngresoHospedaje');
-        }
-    }
-
     protected function buildDetail($item): DOMElement
     {
         $detail = $this->xmlDocument->createElement('detalle');
 
-        // Actividad, producto SIN y unidad salen de CADA LÍNEA (factura_detalles).
         $this->appendText($detail, 'actividadEconomica', (string) $item->facdetacteco);
         $this->appendText($detail, 'codigoProductoSin', (string) $item->facdetprodsin);
         $this->appendText($detail, 'codigoProducto', (string) $item->facdetcodprod);
+
+        // Extensión dinámica antes de <descripcion> (ej. codigoTipoHabitacion en Sector 16)
+        $this->sectorStrategy->agregarNodosDetalleAntesDescripcion($this, $detail, $item);
+
         $this->appendText($detail, 'descripcion', $item->facdetdesc);
         $this->appendText($detail, 'cantidad', $this->money($item->facdetcnt));
         $this->appendText($detail, 'unidadMedida', (string) $item->facdetunimed);
@@ -348,34 +284,29 @@ class SiatXmlBuilder
 
         $this->appendText($detail, 'subTotal', $this->money($item->facdetsub));
 
-        if ($this->resolverSector() === Factura::SECTOR_HOTELES) {
-            $this->appendOptionalText($detail, 'codigoTipoHabitacion', $item->facdettipohab ?? null);
-            $this->appendOptionalText($detail, 'detalleHuespedes', $item->facdetdethuesp ?? null);
-        } else {
-            $this->appendNil($detail, 'numeroSerie');
-            $this->appendNil($detail, 'numeroImei');
-        }
+        // Extensión dinámica después de <subTotal> (ej. numeroSerie/numeroImei en Sector 1, detalleHuespedes en Sector 16)
+        $this->sectorStrategy->agregarNodosDetalleDespuesSubtotal($this, $detail, $item);
 
         return $detail;
     }
 
     // =========================================================
-    // 3. HELPERS
+    // 3. HELPERS XML (públicos para las estrategias de sector)
     // =========================================================
 
-    protected function money($value): string
+    public function money($value): string
     {
         return number_format((float) $value, 2, '.', '');
     }
 
-    protected function appendText(DOMElement $parent, string $tag, string $value): void
+    public function appendText(DOMElement $parent, string $tag, string $value): void
     {
         $parent->appendChild(
             $this->xmlDocument->createElement($tag, htmlspecialchars($value, ENT_XML1))
         );
     }
 
-    protected function appendOptionalText(DOMElement $parent, string $tag, mixed $value): void
+    public function appendOptionalText(DOMElement $parent, string $tag, mixed $value): void
     {
         if ($value === null || $value === '') {
             $this->appendNil($parent, $tag);
@@ -385,7 +316,7 @@ class SiatXmlBuilder
         $this->appendText($parent, $tag, (string) $value);
     }
 
-    protected function appendNil(DOMElement $parent, string $tag): void
+    public function appendNil(DOMElement $parent, string $tag): void
     {
         $node = $this->xmlDocument->createElement($tag);
         $node->setAttribute('xsi:nil', 'true');
