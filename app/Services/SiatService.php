@@ -7,11 +7,11 @@ use App\Models\SiatCodigo;
 use App\Models\SiatTransaccion;
 use Carbon\Carbon;
 use Carbon\CarbonInterface;
-use SoapClient;
-use SoapFault;
-use Exception;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use SoapClient;
+use SoapFault;
+use Throwable;
 
 class SiatService
 {
@@ -31,8 +31,7 @@ class SiatService
     /**
      * Se construye POR EMISOR (el token es compartido por NIT, sale de la
      * fila `emisores`, no de config/siat.php) y opcionalmente por un punto
-     * de venta específico — si no se indica, usa el (0,0) del emisor, que
-     * sigue siendo válido para emisores con una sola dosificación.
+     * de venta específico — si no se indica, usa el (0,0) del emisor.
      */
     public function __construct(Emisor $emisor, ?int $branchCode = null, ?int $posCode = null)
     {
@@ -48,14 +47,13 @@ class SiatService
 
         $this->timeout = (int) config('siat.timeout', 10);
 
-        // URL base según el ambiente del emisor (global, de config).
         $urls = config('siat.ambiente_urls');
-        $this->baseUrl = $urls[$this->environment] ?? $urls[2];
+        $this->baseUrl = $urls[$this->environment] ?? $urls[Emisor::AMBIENTE_PILOTO];
     }
 
     /**
-     * Crea el cliente SOAP. Pre-descarga el WSDL a disco para resolver
-     * SSL/apikey/timeout, y el SoapClient solo lee un archivo local.
+     * Crea el cliente SOAP. Pre-descarga el WSDL a disco de forma atómica
+     * para resolver SSL/apikey/timeout, y el SoapClient solo lee el archivo local.
      */
     private function getSoapClient(string $endpoint): SoapClient
     {
@@ -68,7 +66,7 @@ class SiatService
         if (!is_dir($cacheDir) && !mkdir($cacheDir, 0755, true) && !is_dir($cacheDir)) {
             throw new SoapFault('CLIENT', "No se pudo crear el directorio de caché WSDL: {$cacheDir}");
         }
-        // El WSDL se cachea por emisor+endpoint (el token va en la descarga).
+
         $wsdlFile   = $cacheDir . DIRECTORY_SEPARATOR . md5($url . $this->token) . '.wsdl';
         $needsFetch = !file_exists($wsdlFile) || (time() - filemtime($wsdlFile)) > $ttl;
 
@@ -90,9 +88,14 @@ class SiatService
             $curlErr  = curl_error($ch);
             curl_close($ch);
 
-            if ($body === false || $httpCode !== 200 || empty($body)) {
+            $esWsdlValido = is_string($body)
+                && $httpCode === 200
+                && $body !== ''
+                && (str_contains($body, '<definitions') || str_contains($body, ':definitions'));
+
+            if (!$esWsdlValido) {
                 if (file_exists($wsdlFile)) {
-                    Log::warning("WSDL no descargable ({$httpCode} {$curlErr}); usando caché previa.");
+                    Log::warning("WSDL no descargable o inválido ({$httpCode} {$curlErr}); usando caché previa.");
                 } else {
                     throw new SoapFault(
                         'HTTP',
@@ -100,7 +103,12 @@ class SiatService
                     );
                 }
             } else {
-                file_put_contents($wsdlFile, $body);
+                $tmpFile = $wsdlFile . '.' . uniqid('', true) . '.tmp';
+                if (file_put_contents($tmpFile, $body, LOCK_EX) !== false) {
+                    if (!@rename($tmpFile, $wsdlFile)) {
+                        @unlink($tmpFile);
+                    }
+                }
             }
         }
 
@@ -152,7 +160,6 @@ class SiatService
     {
         $msg = strtolower($fault->getMessage());
         $signals = [
-            // Fallos de red local (nuestra conectividad).
             'could not connect',
             'timed out',
             'timeout',
@@ -164,11 +171,6 @@ class SiatService
             'ssl',
             'could not fetch http headers',
             'no se pudo descargar el wsdl',
-            // Caída del lado del SIAT (5xx en la respuesta HTTP del propio SIN).
-            // OJO: 401/403 NO se incluyen a propósito — son rechazos de
-            // autenticación/autorización (credenciales, límites, etc.), no
-            // evidencia de que el SIAT esté caído; tratarlos como offline
-            // generaría eventos de contingencia falsos.
             'http 500',
             'http 502',
             'http 503',
@@ -196,24 +198,25 @@ class SiatService
         ?int $facturaId = null
     ): void {
         try {
+            $flags = JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE;
+
             SiatTransaccion::create([
                 'emiid'    => $this->emisor->emiid,
                 'stxfacid' => $facturaId,
                 'stxserv'  => $servicio,
-                'stxpet'   => json_encode($this->sanitizarBinariosParaLog($peticion)),
-                'stxresp'  => is_string($respuesta) ? $respuesta : json_encode($respuesta),
+                'stxpet'   => json_encode($this->sanitizarBinariosParaLog($peticion), $flags) ?: '{}',
+                'stxresp'  => is_string($respuesta) ? $respuesta : (json_encode($respuesta, $flags) ?: '{}'),
                 'stxest'   => $estado,
                 'stxfch'   => now(),
             ]);
-        } catch (Exception $e) {
+        } catch (Throwable $e) {
             Log::error("No se pudo registrar la transacción SIAT ({$servicio}): " . $e->getMessage());
         }
     }
 
     /**
      * Reemplaza campos binarios (ej. 'archivo', gzip crudo) por un
-     * placeholder legible antes de loguear — json_encode() falla en
-     * silencio con bytes que no son UTF-8 válido.
+     * placeholder legible antes de loguear.
      */
     private function sanitizarBinariosParaLog(array $data): array
     {
@@ -251,35 +254,57 @@ class SiatService
         }
     }
 
-    public function getCuis(): array
+    /**
+     * Obtiene el CUIS del emisor+ambiente+sucursal+PDV.
+     * Con $forzarSoap = true consulta directamente al SIAT (usado por renovación).
+     */
+    public function getCuis(bool $forzarSoap = false): array
     {
-        // 1. BUSCAR CUIS LOCAL VIGENTE PRIMERO
-        $cuisLocal = \App\Models\SiatCodigo::where('emiid', $this->emisor->emiid)
-            ->where('scotipo', 'CUIS')
-            ->where('scoest', true)
-            ->where('scoven', '>', now())
-            ->first();
+        if (!$forzarSoap) {
+            $cuisLocal = SiatCodigo::query()
+                ->where('emiid', $this->emisor->emiid)
+                ->where('scotipo', SiatCodigo::TIPO_CUIS)
+                ->where('scoamb', $this->environment)
+                ->where('scosuc', $this->branchCode)
+                ->where('scopdv', $this->posCode)
+                ->where('scoest', true)
+                ->where('scoven', '>', now())
+                ->latest('scoemi')
+                ->first();
 
-        if ($cuisLocal) {
-            // Retorna tu CUIS local registrado (ej. 9BDCABFB) sin ir a internet
-            return ['success' => true, 'codigo' => $cuisLocal->scovalor];
+            if ($cuisLocal) {
+                return [
+                    'success'       => true,
+                    'codigo'        => $cuisLocal->scovalor,
+                    'fechaVigencia' => $cuisLocal->scoven?->toIso8601String(),
+                ];
+            }
         }
 
-        // 2. SI NO EXISTE LOCALMENTE, PROCEDE CON LA LLAMADA SOAP HABITUAL
         $params = ['SolicitudCuis' => $this->getBaseParameters()];
         try {
             $client   = $this->getSoapClient('FacturacionCodigos');
             $response = $client->cuis($params);
+            $r        = $response->RespuestaCuis ?? null;
 
-            if (isset($response->RespuestaCuis->transaccion) && $response->RespuestaCuis->transaccion) {
+            $transaccionOk = $r && !empty($r->transaccion) && !empty($r->codigo);
+            $cuisYaVigente = $r && !empty($r->codigo) && $this->contieneCodigoMensaje($r, 980);
+
+            if ($transaccionOk || $cuisYaVigente) {
                 $this->registrarTransaccion('cuis', $params, $response, SiatTransaccion::ESTADO_EXITO);
-                return ['success' => true, 'codigo' => $response->RespuestaCuis->codigo];
+                return [
+                    'success'       => true,
+                    'codigo'        => $r->codigo,
+                    'fechaVigencia' => $r->fechaVigencia ?? null,
+                ];
             }
+
             $this->registrarTransaccion('cuis', $params, $response, SiatTransaccion::ESTADO_RECHAZO);
             return [
-                'success' => false,
-                'error' => 'Rechazado por SIAT',
-                'detalles' => $response->RespuestaCuis->mensajesList ?? 'Error desconocido'
+                'success'  => false,
+                'error'    => 'Rechazado por SIAT',
+                'mensaje'  => $this->extractSiatMessage($r),
+                'detalles' => $r->mensajesList ?? 'Error desconocido',
             ];
         } catch (SoapFault $fault) {
             Log::error('SIAT getCuis: ' . $fault->getMessage());
@@ -292,9 +317,9 @@ class SiatService
             );
             return [
                 'success' => false,
-                'error' => 'Fallo de conexión SOAP',
+                'error'   => 'Fallo de conexión SOAP',
                 'mensaje' => $fault->getMessage(),
-                'offline' => $offline
+                'offline' => $offline,
             ];
         }
     }
@@ -305,21 +330,24 @@ class SiatService
         try {
             $client   = $this->getSoapClient('FacturacionCodigos');
             $response = $client->cufd($params);
+            $r        = $response->RespuestaCufd ?? null;
 
-            if (isset($response->RespuestaCufd->transaccion) && $response->RespuestaCufd->transaccion) {
+            if ($r && !empty($r->transaccion)) {
                 $this->registrarTransaccion('cufd', $params, $response, SiatTransaccion::ESTADO_EXITO);
                 return [
                     'success'       => true,
-                    'codigo'        => $response->RespuestaCufd->codigo,
-                    'codigoControl' => $response->RespuestaCufd->codigoControl,
-                    'fechaVigencia' => $response->RespuestaCufd->fechaVigencia,
+                    'codigo'        => $r->codigo,
+                    'codigoControl' => $r->codigoControl,
+                    'fechaVigencia' => $r->fechaVigencia,
                 ];
             }
+
             $this->registrarTransaccion('cufd', $params, $response, SiatTransaccion::ESTADO_RECHAZO);
             return [
-                'success' => false,
-                'error' => 'Rechazado por SIAT',
-                'detalles' => $response->RespuestaCufd->mensajesList ?? 'Error desconocido'
+                'success'  => false,
+                'error'    => 'Rechazado por SIAT',
+                'mensaje'  => $this->extractSiatMessage($r),
+                'detalles' => $r->mensajesList ?? 'Error desconocido',
             ];
         } catch (SoapFault $fault) {
             Log::error('SIAT getCufd: ' . $fault->getMessage());
@@ -332,9 +360,9 @@ class SiatService
             );
             return [
                 'success' => false,
-                'error' => 'Fallo de conexión SOAP',
+                'error'   => 'Fallo de conexión SOAP',
                 'mensaje' => $fault->getMessage(),
-                'offline' => $offline
+                'offline' => $offline,
             ];
         }
     }
@@ -344,13 +372,15 @@ class SiatService
     // ==========================================
 
     /**
-     * Guarda una credencial de forma atómica, respetando el índice único
-     * parcial: primero desactiva las vigentes del mismo emisor+tipo+dosificación,
-     * luego inserta la nueva activa.
+     * Guarda una credencial de forma atómica serializando por emisor para
+     * evitar colisiones sobre el índice único parcial en PostgreSQL.
      */
     private function storeCredential(string $type, string $code, ?string $controlCode, $issuedAt, $expiresAt): SiatCodigo
     {
         return DB::transaction(function () use ($type, $code, $controlCode, $issuedAt, $expiresAt) {
+            // Serializa renovaciones concurrentes del mismo emisor.
+            Emisor::whereKey($this->emisor->emiid)->lockForUpdate()->first();
+
             SiatCodigo::query()
                 ->where('emiid', $this->emisor->emiid)
                 ->where('scotipo', $type)
@@ -377,7 +407,6 @@ class SiatService
 
     /**
      * CUIS vigente del emisor; si no hay, lo pide al SIAT y lo persiste.
-     * Vigencia legal ~1 año; usamos 11 meses de margen.
      */
     public function getActiveCuis(): ?string
     {
@@ -396,11 +425,16 @@ class SiatService
             return $cred->scovalor;
         }
 
-        $response = $this->getCuis();
+        $response = $this->getCuis(true);
         if (!($response['success'] ?? false)) {
-            Log::error('SIAT: no se pudo renovar CUIS para emisor ' . $this->emisor->eminit);
+            Log::error("SIAT: no se pudo renovar CUIS para emisor {$this->emisor->eminit} (suc {$this->branchCode}, PDV {$this->posCode}). "
+                . ($response['mensaje'] ?? $response['error'] ?? ''));
             return null;
         }
+
+        $vigencia = !empty($response['fechaVigencia'])
+            ? Carbon::parse($response['fechaVigencia'])
+            : now()->addMonths(11);
 
         try {
             $cred = $this->storeCredential(
@@ -408,10 +442,10 @@ class SiatService
                 $response['codigo'],
                 null,
                 now(),
-                now()->addMonths(11)
+                $vigencia
             );
             return $cred->scovalor;
-        } catch (Exception $e) {
+        } catch (Throwable $e) {
             Log::error('SIAT: fallo al persistir CUIS. ' . $e->getMessage());
             return null;
         }
@@ -419,11 +453,7 @@ class SiatService
 
     /**
      * Renueva el CUIS de forma proactiva si está por vencer dentro de
-     * $diasAviso días (o si ya no hay uno vigente). A diferencia de
-     * getActiveCuis() — que solo renueva cuando el actual YA venció — esto
-     * adelanta la renovación antes del corte real de ~365 días, para no
-     * depender de que la primera factura después del vencimiento pague el
-     * costo justo cuando ya es tarde.
+     * $diasAviso días (o si ya no hay uno vigente).
      *
      * @return array{renovado: bool, vigente_hasta: ?string, error?: string}
      */
@@ -452,28 +482,42 @@ class SiatService
             Log::warning("SIAT: emisor {$this->emisor->eminit} (suc {$this->branchCode}, PDV {$this->posCode}) sin CUIS vigente; renovando.");
         }
 
-        $response = $this->getCuis();
+        $response = $this->getCuis(true);
         if (!($response['success'] ?? false)) {
             $mensaje = "No se pudo renovar el CUIS del emisor {$this->emisor->eminit} (suc {$this->branchCode}, PDV {$this->posCode}).";
-            Log::critical($mensaje . ' ' . ($response['error'] ?? ''));
+            Log::critical($mensaje . ' ' . ($response['mensaje'] ?? $response['error'] ?? ''));
             return ['renovado' => false, 'vigente_hasta' => $cuis?->scoven?->toDateString(), 'error' => $mensaje];
         }
 
+        // Si el SIN devolvió exactamente el mismo CUIS vigente (código 980), no fingimos renovación nueva.
+        if ($vigente && $cuis->scovalor === $response['codigo']) {
+            if (!empty($response['fechaVigencia'])) {
+                $cuis->update(['scoven' => Carbon::parse($response['fechaVigencia'])]);
+            }
+            return ['renovado' => false, 'vigente_hasta' => $cuis->fresh()->scoven->toDateString()];
+        }
+
+        $vigencia = !empty($response['fechaVigencia'])
+            ? Carbon::parse($response['fechaVigencia'])
+            : now()->addMonths(11);
+
         try {
-            $nuevo = $this->storeCredential(SiatCodigo::TIPO_CUIS, $response['codigo'], null, now(), now()->addMonths(11));
+            $nuevo = $this->storeCredential(SiatCodigo::TIPO_CUIS, $response['codigo'], null, now(), $vigencia);
             return ['renovado' => true, 'vigente_hasta' => $nuevo->scoven->toDateString()];
-        } catch (Exception $e) {
+        } catch (Throwable $e) {
             Log::error('SIAT: fallo al persistir la renovación proactiva del CUIS. ' . $e->getMessage());
             return ['renovado' => false, 'vigente_hasta' => $cuis?->scoven?->toDateString(), 'error' => $e->getMessage()];
         }
     }
 
     /**
-     * CUFD vigente del emisor (modelo SiatCodigo); si no hay, lo renueva.
-     * Vigencia ~24h.
+     * CUFD vigente del emisor (modelo SiatCodigo); si no hay o está a menos
+     * de $margenMinutos de vencer, lo renueva.
      */
-    public function getActiveCufd(): ?SiatCodigo
+    public function getActiveCufd(int $margenMinutos = 5): ?SiatCodigo
     {
+        $limiteVigencia = Carbon::now()->addMinutes(max(0, $margenMinutos));
+
         $cufd = SiatCodigo::query()
             ->where('emiid', $this->emisor->emiid)
             ->where('scotipo', SiatCodigo::TIPO_CUFD)
@@ -481,7 +525,7 @@ class SiatService
             ->where('scosuc', $this->branchCode)
             ->where('scopdv', $this->posCode)
             ->where('scoest', true)
-            ->where('scoven', '>', Carbon::now())
+            ->where('scoven', '>', $limiteVigencia)
             ->latest('scoven')
             ->first();
 
@@ -491,13 +535,14 @@ class SiatService
 
         $cuis = $this->getActiveCuis();
         if (!$cuis) {
-            Log::error('SIAT getActiveCufd: sin CUIS para renovar el CUFD.');
+            Log::error("SIAT getActiveCufd: sin CUIS para renovar CUFD (emisor {$this->emisor->eminit}, suc {$this->branchCode}, PDV {$this->posCode}).");
             return null;
         }
 
         $response = $this->getCufd($cuis);
         if (empty($response['success']) || empty($response['fechaVigencia'])) {
-            Log::error('SIAT getActiveCufd: fallo al renovar CUFD.');
+            $detalle = $response['mensaje'] ?? $response['error'] ?? 'respuesta sin fechaVigencia';
+            Log::error("SIAT getActiveCufd: fallo al renovar CUFD (emisor {$this->emisor->eminit}, suc {$this->branchCode}, PDV {$this->posCode}): {$detalle}");
             return null;
         }
 
@@ -509,7 +554,7 @@ class SiatService
                 Carbon::now(),
                 Carbon::parse($response['fechaVigencia'])
             );
-        } catch (Exception $e) {
+        } catch (Throwable $e) {
             Log::error('SIAT: fallo al persistir CUFD. ' . $e->getMessage());
             return null;
         }
@@ -521,7 +566,7 @@ class SiatService
 
     /**
      * Envía la factura al SIAT (online). Devuelve estado normalizado:
-     *  status: 'accepted' | 'rejected' | 'offline'
+     * status: 'accepted' | 'rejected' | 'offline'
      */
     public function receiveInvoice(
         string $cuis,
@@ -553,19 +598,19 @@ class SiatService
             if ($r && !empty($r->transaccion)) {
                 $this->registrarTransaccion('recepcionFactura', $params, $response, SiatTransaccion::ESTADO_EXITO, $facturaId);
                 return [
-                    'status' => 'accepted',
+                    'status'          => 'accepted',
                     'codigoRecepcion' => $r->codigoRecepcion ?? null,
-                    'mensaje' => 'Factura recibida por el SIAT',
-                    'raw' => $response
+                    'mensaje'         => 'Factura recibida por el SIAT',
+                    'raw'             => $response,
                 ];
             }
 
             $this->registrarTransaccion('recepcionFactura', $params, $response, SiatTransaccion::ESTADO_RECHAZO, $facturaId);
             return [
-                'status' => 'rejected',
+                'status'          => 'rejected',
                 'codigoRecepcion' => null,
-                'mensaje' => $this->extractSiatMessage($r),
-                'raw' => $response
+                'mensaje'         => $this->extractSiatMessage($r),
+                'raw'             => $response,
             ];
         } catch (SoapFault $fault) {
             Log::error('SIAT receiveInvoice: ' . $fault->getMessage());
@@ -578,10 +623,10 @@ class SiatService
                 $facturaId
             );
             return [
-                'status'  => $offline ? 'offline' : 'rejected',
+                'status'          => $offline ? 'offline' : 'rejected',
                 'codigoRecepcion' => null,
-                'mensaje' => $fault->getMessage(),
-                'raw' => null,
+                'mensaje'         => $fault->getMessage(),
+                'raw'             => null,
             ];
         }
     }
@@ -635,15 +680,13 @@ class SiatService
             return [
                 'status'  => $offline ? 'offline' : 'rejected',
                 'mensaje' => $fault->getMessage(),
-                'raw' => null,
+                'raw'     => null,
             ];
         }
     }
 
     /**
-     * Revierte una anulación hecha por error. Verificado contra el WSDL
-     * real (reversionAnulacionFactura / solicitudReversionAnulacion): el
-     * request es igual al de anulacionFactura pero sin codigoMotivo.
+     * Revierte una anulación hecha por error.
      */
     public function reversionAnulacionFactura(
         string $cuis,
@@ -688,24 +731,13 @@ class SiatService
             return [
                 'status'  => $offline ? 'offline' : 'rejected',
                 'mensaje' => $fault->getMessage(),
-                'raw' => null,
+                'raw'     => null,
             ];
         }
     }
 
     /**
-     * Consulta ante el SIAT el estado oficial de una factura ya emitida
-     * (operación 'verificacionEstadoFactura', confirmada en el WSDL real de
-     * ServicioFacturacionCompraVenta — ver storage/app/siat/wsdl). El
-     * nombre del nodo de petición ('SolicitudServicioVerificacionEstadoFactura') sigue
-     * el mismo patrón mecánico Solicitud+Servicio+NombreOperación que el
-     * resto de operaciones de este servicio (recepcionFactura →
-     * SolicitudServicioRecepcionFactura, anulacionFactura →
-     * SolicitudServicioAnulacionFactura); a diferencia de esas, esta
-     * respuesta no se confirmó todavía en vivo contra el piloto, así que se
-     * intenta primero el nodo específico de estado y se cae al genérico
-     * RespuestaServicioFacturacion si el SIAT responde con ese en su lugar.
-     *
+     * Consulta ante el SIAT el estado oficial de una factura ya emitida.
      * status: 'valida' | 'anulada' | 'no_existe' | 'error'
      */
     public function verificarEstadoFactura(
@@ -738,12 +770,15 @@ class SiatService
 
             $this->registrarTransaccion('verificacionEstadoFactura', $params, $response, SiatTransaccion::ESTADO_EXITO, $facturaId);
 
-            $descripcion = strtoupper($r->codigoDescripcion ?? $r->estadoFactura ?? '');
+            $codigoEstado = isset($r->codigoEstado) ? (int) $r->codigoEstado : null;
+            $descripcion  = $this->normalizarTextoEstado($r->codigoDescripcion ?? $r->estadoFactura ?? '');
+
             $status = match (true) {
-                str_contains($descripcion, 'ANULA')  => 'anulada',
-                str_contains($descripcion, 'VALID')  => 'valida',
-                str_contains($descripcion, 'EXISTE') => 'no_existe',
-                default                                => 'error',
+                $codigoEstado === 691 || str_contains($descripcion, 'ANULA')                             => 'anulada',
+                $codigoEstado === 692 || str_contains($descripcion, 'EXISTE')                            => 'no_existe',
+                str_contains($descripcion, 'INVALID') || str_contains($descripcion, 'NO VALID')          => 'error',
+                $codigoEstado === 690 || str_contains($descripcion, 'VALID')                             => 'valida',
+                default                                                                                  => 'error',
             };
 
             return [
@@ -775,16 +810,6 @@ class SiatService
     // CONTINGENCIA (EVENTOS SIGNIFICATIVOS Y PAQUETES OFFLINE)
     // ==========================================
 
-    /**
-     * Registra ante el SIAT un Evento Significativo ya CERRADO (con inicio
-     * y fin conocidos). En nuestro modelo el evento se declara de forma
-     * retroactiva: se detecta la falla, se sigue facturando offline, y solo
-     * al recuperar conexión se informa al SIAT el período que estuvo caído.
-     *
-     * $cufdAuth: CUFD vigente AHORA (para autenticar esta llamada, ya en línea).
-     * $cufdEvento: el CUFD que realmente se usó para las facturas offline
-     *              durante la contingencia (el que ya no era válido en ese momento).
-     */
     public function registrarEventoSignificativo(
         string $cuis,
         string $cufdAuth,
@@ -836,16 +861,6 @@ class SiatService
         }
     }
 
-    /**
-     * Envía el paquete (.tar.gz de varias facturas offline) referenciando
-     * el código de recepción del Evento Significativo ya registrado.
-     *
-     * $cafc: código CAFC cuando el paquete son facturas manuales transcritas
-     * (talón preimpreso, ver ContingenciaService::enviarPaqueteCafc()); null
-     * para un paquete de offline normal. El campo existe en el WSDL real
-     * (SolicitudServicioRecepcionPaquete.cafc, opcional) — verificado
-     * bajando el esquema del piloto, no se adivinó.
-     */
     public function enviarPaqueteOffline(
         string $cuis,
         string $cufd,
@@ -886,19 +901,19 @@ class SiatService
             if ($r && !empty($r->transaccion)) {
                 $this->registrarTransaccion('recepcionPaqueteFactura', $params, $response, SiatTransaccion::ESTADO_EXITO);
                 return [
-                    'status' => 'received',
+                    'status'          => 'received',
                     'codigoRecepcion' => $r->codigoRecepcion ?? null,
-                    'mensaje' => 'Paquete recibido por el SIAT, pendiente de validación',
-                    'raw' => $response
+                    'mensaje'         => 'Paquete recibido por el SIAT, pendiente de validación',
+                    'raw'             => $response,
                 ];
             }
 
             $this->registrarTransaccion('recepcionPaqueteFactura', $params, $response, SiatTransaccion::ESTADO_RECHAZO);
             return [
-                'status' => 'rejected',
+                'status'          => 'rejected',
                 'codigoRecepcion' => null,
-                'mensaje' => $this->extractSiatMessage($r),
-                'raw' => $response
+                'mensaje'         => $this->extractSiatMessage($r),
+                'raw'             => $response,
             ];
         } catch (SoapFault $fault) {
             Log::error('SIAT enviarPaqueteOffline: ' . $fault->getMessage());
@@ -910,25 +925,17 @@ class SiatService
                 $offline ? SiatTransaccion::ESTADO_OFFLINE : SiatTransaccion::ESTADO_RECHAZO
             );
             return [
-                'status'  => $offline ? 'offline' : 'rejected',
+                'status'          => $offline ? 'offline' : 'rejected',
                 'codigoRecepcion' => null,
-                'mensaje' => $fault->getMessage(),
-                'raw' => null,
+                'mensaje'         => $fault->getMessage(),
+                'raw'             => null,
             ];
         }
     }
 
     /**
      * Consulta el resultado de validación de un paquete ya enviado.
-     * status: 'accepted' | 'observed' | 'rejected' | 'processing'
-     *
-     * 'mensajes': mensajesList normalizado — cada uno con numeroArchivo
-     * (posición del documento dentro del .tar, ver Factura::facnumeroarchivo)
-     * y advertencia (si es solo un aviso, no un rechazo real de ese
-     * documento puntual). Permite a ContingenciaService distinguir, dentro
-     * de un paquete RECHAZADA/OBSERVADA, cuáles documentos puntuales
-     * tuvieron un error real — sin esto, un solo documento malo tumbaría
-     * todo el paquete completo.
+     * status: 'accepted' | 'observed' | 'rejected' | 'processing' | 'offline'
      */
     public function validarPaqueteOffline(
         string $cuis,
@@ -952,20 +959,24 @@ class SiatService
             $response = $client->validacionRecepcionPaqueteFactura($params);
             $r = $response->RespuestaServicioFacturacion ?? null;
 
-            $codigoDescripcion = strtoupper($r->codigoDescripcion ?? '');
+            $codigoEstado      = isset($r->codigoEstado) ? (int) $r->codigoEstado : null;
+            $codigoDescripcion = $this->normalizarTextoEstado($r->codigoDescripcion ?? '');
+
             $status = match (true) {
-                $codigoDescripcion === 'VALIDADA'   => 'accepted',
-                $codigoDescripcion === 'OBSERVADA'  => 'observed',
-                $codigoDescripcion === 'RECHAZADA'  => 'rejected',
-                $codigoDescripcion === 'EN PROCESO' => 'processing',
-                default                              => 'rejected',
+                $codigoEstado === 908 || $codigoDescripcion === 'VALIDADA'                                => 'accepted',
+                $codigoEstado === 904 || $codigoDescripcion === 'OBSERVADA'                               => 'observed',
+                $codigoEstado === 901 || in_array($codigoDescripcion, ['EN PROCESO', 'PENDIENTE'], true)  => 'processing',
+                $codigoEstado === 902 || $codigoDescripcion === 'RECHAZADA'                               => 'rejected',
+                default                                                                                   => 'rejected',
             };
 
             $this->registrarTransaccion(
                 'validacionRecepcionPaqueteFactura',
                 $params,
                 $response,
-                $status === 'accepted' ? SiatTransaccion::ESTADO_EXITO : SiatTransaccion::ESTADO_RECHAZO
+                in_array($status, ['accepted', 'processing'], true)
+                    ? SiatTransaccion::ESTADO_EXITO
+                    : SiatTransaccion::ESTADO_RECHAZO
             );
 
             return [
@@ -984,9 +995,10 @@ class SiatService
                 $offline ? SiatTransaccion::ESTADO_OFFLINE : SiatTransaccion::ESTADO_RECHAZO
             );
             return [
-                'status'  => $offline ? 'offline' : 'rejected',
-                'mensaje' => $fault->getMessage(),
-                'raw'     => null,
+                'status'   => $offline ? 'offline' : 'rejected',
+                'mensaje'  => $fault->getMessage(),
+                'mensajes' => [],
+                'raw'      => null,
             ];
         }
     }
@@ -995,13 +1007,6 @@ class SiatService
     // SINCRONIZACIÓN DE CATÁLOGOS PARAMÉTRICOS
     // ==========================================
 
-    /**
-     * Llama una operación de sincronización genérica y normaliza su
-     * resultado. Todas comparten el mismo request (SolicitudSincronizacion)
-     * y el mismo patrón de respuesta (nodo con .transaccion + una lista),
-     * verificado contra el WSDL real de FacturacionSincronizacion — solo
-     * cambia el nombre del nodo de respuesta y el de su campo de lista.
-     */
     private function sincronizar(string $operacion, string $nodoRespuesta, string $campoLista): array
     {
         $cuis = $this->getActiveCuis();
@@ -1023,11 +1028,11 @@ class SiatService
 
             $this->registrarTransaccion($operacion, $params, $response, SiatTransaccion::ESTADO_EXITO);
 
-            // El SoapClient colapsa un array de un solo elemento a un
-            // objeto suelto en vez de devolver una lista de 1.
             $items = $r->$campoLista ?? [];
             if (is_object($items)) {
                 $items = [$items];
+            } elseif (!is_array($items)) {
+                $items = [];
             }
 
             return ['success' => true, 'items' => $items];
@@ -1044,70 +1049,58 @@ class SiatService
         }
     }
 
-    /** Actividades económicas asociadas al NIT del emisor (por emisor). */
     public function sincronizarActividades(): array
     {
         return $this->sincronizar('sincronizarActividades', 'RespuestaListaActividades', 'listaActividades');
     }
 
-    /** Productos/servicios homologados por el SIN para las actividades del emisor (por emisor). */
     public function sincronizarProductosServicios(): array
     {
         return $this->sincronizar('sincronizarListaProductosServicios', 'RespuestaListaProductos', 'listaCodigos');
     }
 
-    /** Catálogo de unidades de medida (global). */
     public function sincronizarUnidadesMedida(): array
     {
         return $this->sincronizar('sincronizarParametricaUnidadMedida', 'RespuestaListaParametricas', 'listaCodigos');
     }
 
-    /** Leyendas obligatorias por actividad económica, para alternar en la representación gráfica (global). */
     public function sincronizarLeyendas(): array
     {
         return $this->sincronizar('sincronizarListaLeyendasFactura', 'RespuestaListaParametricasLeyendas', 'listaLeyendas');
     }
 
-    /** Catálogo de tipos de documento de identidad (global). */
     public function sincronizarTiposDocumentoIdentidad(): array
     {
         return $this->sincronizar('sincronizarParametricaTipoDocumentoIdentidad', 'RespuestaListaParametricas', 'listaCodigos');
     }
 
-    /** Catálogo de métodos de pago (global). */
     public function sincronizarMetodosPago(): array
     {
         return $this->sincronizar('sincronizarParametricaTipoMetodoPago', 'RespuestaListaParametricas', 'listaCodigos');
     }
 
-    /** Catálogo de motivos de anulación (global). */
     public function sincronizarMotivosAnulacion(): array
     {
         return $this->sincronizar('sincronizarParametricaMotivoAnulacion', 'RespuestaListaParametricas', 'listaCodigos');
     }
 
-    /** Catálogo de tipos de moneda (global). */
     public function sincronizarTiposMoneda(): array
     {
         return $this->sincronizar('sincronizarParametricaTipoMoneda', 'RespuestaListaParametricas', 'listaCodigos');
     }
 
-    /** Catálogo de tipos de documento sector (global) — qué Sector/Documento tiene habilitado emitir el NIT. */
     public function sincronizarTiposDocumentoSector(): array
     {
         return $this->sincronizar('sincronizarParametricaTipoDocumentoSector', 'RespuestaListaParametricas', 'listaCodigos');
     }
 
-    /** Catálogo de motivos de Evento Significativo (global) — distinto de la tabla de eventos ya ocurridos. */
     public function sincronizarMotivosEventoSignificativo(): array
     {
         return $this->sincronizar('sincronizarParametricaEventosSignificativos', 'RespuestaListaParametricas', 'listaCodigos');
     }
 
     /**
-     * Deriva de reloj: compara la hora oficial del SIN contra la hora local
-     * del servidor. No es un catálogo — es un chequeo de diagnóstico para
-     * detectar un desfase que provocaría rechazos de fechaEmision.
+     * Deriva de reloj: compara la hora oficial del SIN contra la hora local.
      *
      * @return array{success: bool, fechaHora?: string, deriva_segundos?: int, mensaje?: string}
      */
@@ -1160,19 +1153,24 @@ class SiatService
         if (isset($response->mensajesList)) {
             $msg = $response->mensajesList;
             if (is_array($msg)) {
-                return collect($msg)->map(fn($m) => $m->descripcion ?? '')->implode(' | ');
+                $texto = collect($msg)
+                    ->map(fn ($m) => trim((string) ($m->descripcion ?? '')))
+                    ->filter()
+                    ->implode(' | ');
+                if ($texto !== '') {
+                    return $texto;
+                }
+            } elseif (!empty($msg->descripcion)) {
+                return (string) $msg->descripcion;
+            } else {
+                return json_encode($msg, JSON_UNESCAPED_UNICODE) ?: 'Respuesta sin mensaje';
             }
-            return $msg->descripcion ?? json_encode($msg);
         }
         return $response->codigoDescripcion ?? 'Respuesta sin mensaje';
     }
 
     /**
-     * Normaliza mensajesList (mensajeRecepcion: codigo, descripcion,
-     * advertencia, numeroArchivo, numeroDetalle — confirmado en el WSDL
-     * real de ServicioFacturacionCompraVenta) a un array plano de arrays.
-     * El SoapClient colapsa un solo elemento a un objeto suelto en vez de
-     * un array de 1, igual que en sincronizar().
+     * Normaliza mensajesList a un array plano de arrays.
      *
      * @return array<int, array{codigo: ?int, descripcion: ?string, advertencia: bool, numeroArchivo: ?int, numeroDetalle: ?int}>
      */
@@ -1187,13 +1185,37 @@ class SiatService
             $mensajes = [$mensajes];
         }
 
-        return collect($mensajes)->map(fn($m) => [
-            'codigo'        => $m->codigo ?? null,
+        return collect($mensajes)->map(fn ($m) => [
+            'codigo'        => isset($m->codigo) ? (int) $m->codigo : null,
             'descripcion'   => $m->descripcion ?? null,
             'advertencia'   => (bool) ($m->advertencia ?? false),
             'numeroArchivo' => isset($m->numeroArchivo) ? (int) $m->numeroArchivo : null,
             'numeroDetalle' => isset($m->numeroDetalle) ? (int) $m->numeroDetalle : null,
         ])->all();
+    }
+
+    private function contieneCodigoMensaje($response, int $codigoBuscado): bool
+    {
+        foreach ($this->normalizarMensajesRecepcion($response) as $mensaje) {
+            if ($mensaje['codigo'] === $codigoBuscado) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private function normalizarTextoEstado(string $texto): string
+    {
+        $upper = trim(mb_strtoupper($texto, 'UTF-8'));
+
+        return strtr($upper, [
+            'Á' => 'A',
+            'É' => 'E',
+            'Í' => 'I',
+            'Ó' => 'O',
+            'Ú' => 'U',
+        ]);
     }
 
     protected function resolverServicioFacturacion(int $codigoDocumentoSector): string

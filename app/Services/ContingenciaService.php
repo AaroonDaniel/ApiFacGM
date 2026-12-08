@@ -9,6 +9,7 @@ use App\Models\PaqueteCafc;
 use App\Models\PuntoVenta;
 use Carbon\CarbonInterface;
 use Exception;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
@@ -17,34 +18,28 @@ use Throwable;
 /**
  * Orquesta el ciclo de vida de un Evento Significativo por caída del SIAT:
  *
- *  1. find-or-create: EmisionService acopla cada factura offline al evento
- *     'activo' del emisor (uno solo por emisor a la vez).
- *  2. reconciliar(): al recuperar conexión, cierra el evento, lo registra
- *     ante el SIAT (retroactivo, con el período real de la caída), empaqueta
- *     las facturas acopladas y envía el paquete.
- *  3. validar(): consulta el resultado de validación del paquete y
- *     actualiza el estado final de cada factura.
- *
- * ESTADO: verificado en vivo end-to-end contra el SIAT piloto (2026-08-03).
- * Ciclo completo probado con datos reales: caída detectada → 3 facturas
- * offline acopladas al mismo evento → reconexión → reconciliar() registra
- * el evento retroactivo, arma y envía el paquete → validar() confirma
- * 'accepted' → las 4 facturas quedan 'aceptada'. reconciliar() es
- * reanudable: si el envío del paquete falla tras registrar el evento
- * (evecodrec ya seteado), un reintento no vuelve a registrar el evento.
+ *  1. acoplar(): asocia cada factura offline al evento 'activo' del PDV.
+ *  2. reconciliar(): al recuperar conexión, cierra y registra el evento
+ *     ante el SIAT, empaqueta las facturas válidas y envía el paquete.
+ *  3. validar() / validarCafc(): consulta el resultado de validación del
+ *     paquete y actualiza el estado final de cada factura.
  */
 class ContingenciaService
 {
+    public const MAX_FACTURAS_POR_PAQUETE = 500;
+
     /**
-     * Devuelve el evento 'activo' del emisor, o crea uno nuevo si no existe.
-     * Se usa el CUFD/CUFD-control que realmente se usó para construir el
-     * XML de la factura que disparó la contingencia.
+     * Devuelve el evento 'activo' del PDV, o crea uno nuevo de forma atómica.
      */
     public function acoplar(Factura $factura, Emisor $emisor, string $cufdUsado, string $controlCodeUsado): EventosSignificativo
     {
         return DB::transaction(function () use ($factura, $emisor, $cufdUsado, $controlCodeUsado) {
+            // Bloquear emisor evita que dos facturas offline simultáneas creen dos eventos activos.
+            Emisor::whereKey($emisor->emiid)->lockForUpdate()->first();
+
             $evento = EventosSignificativo::activoDe($emisor->emiid, $factura->facsuc, $factura->facpdv)
-                ->lockForUpdate()->first();
+                ->lockForUpdate()
+                ->first();
 
             if (!$evento) {
                 $evento = EventosSignificativo::create([
@@ -67,22 +62,10 @@ class ContingenciaService
     }
 
     /**
-     * Registra manualmente un Evento Significativo que el sistema no puede
-     * detectar solo — corte de energía, falla de software/hardware, etc.
-     * (a diferencia de "SIAT inaccesible", que sí se detecta automático
-     * cuando una factura no logra emitirse online, ver acoplar()).
+     * Registra manualmente un Evento Significativo (corte de energía, falla
+     * de software/hardware, etc.) e intenta reconciliarlo de inmediato.
      *
-     * Se reporta DESPUÉS de que ya pasó (inicio y fin conocidos): tiene
-     * sentido — si el corte apagó el propio servidor, nadie puede llamar
-     * a este método hasta que vuelva la luz y con ella la conexión.
-     *
-     * Intenta registrar el evento ante el SIAT de inmediato; si falla (sin
-     * red, sin CUIS/CUFD), el evento queda ACTIVO igual, y el ciclo normal
-     * de reconciliación (cron de 5 min, o la próxima factura online
-     * aceptada de ese punto de venta) lo reintenta solo — mismo mecanismo
-     * reanudable que ya usan los eventos detectados automáticamente.
-     *
-     * @throws Exception si ya hay un evento sin resolver para ese punto de venta.
+     * @throws Exception si ya hay un evento activo para ese punto de venta.
      */
     public function registrarManual(
         Emisor $emisor,
@@ -95,33 +78,51 @@ class ContingenciaService
         $existente = EventosSignificativo::activoDe($emisor->emiid, $puntoVenta->pvsuc, $puntoVenta->pvpdv)->first();
         if ($existente) {
             throw new Exception("Ya hay un evento significativo activo (#{$existente->eveid}) para este punto de venta "
-                . '(sucursal ' . $puntoVenta->pvsuc . ", PDV {$puntoVenta->pvpdv}); no se puede registrar uno nuevo "
+                . "(sucursal {$puntoVenta->pvsuc}, PDV {$puntoVenta->pvpdv}); no se puede registrar uno nuevo "
                 . 'mientras el anterior no se resuelva.');
         }
 
-        $siat = new SiatService($emisor, $puntoVenta->pvsuc, $puntoVenta->pvpdv);
+        $siat = $this->crearSiatService($emisor, $puntoVenta->pvsuc, $puntoVenta->pvpdv);
         $cufdActual = $siat->getActiveCufd();
 
         if (!$cufdActual) {
             throw new Exception('No se pudo obtener un CUFD vigente para registrar el evento (se requiere estar en línea).');
         }
 
-        $evento = EventosSignificativo::create([
-            'emiid'       => $emisor->emiid,
-            'evesuc'      => $puntoVenta->pvsuc,
-            'evepdv'      => $puntoVenta->pvpdv,
-            'evecod'      => $codigoMotivo,
-            'evedesc'     => $descripcion,
-            'eveini'      => $inicio,
-            'evefin'      => $fin,
-            // Sin facturas offline construidas durante este evento (por
-            // definición: se reporta después de que ya pasó), no hay un
-            // CUFD "usado en la contingencia" real que registrar — se
-            // deja constancia del que estaba vigente al reportarlo.
-            'evecufd'     => $cufdActual->scovalor,
-            'evecufdctrl' => $cufdActual->scocodctrl,
-            'eveest'      => EventosSignificativo::ESTADO_ACTIVO,
-        ]);
+        $evento = DB::transaction(function () use (
+            $emisor,
+            $puntoVenta,
+            $codigoMotivo,
+            $descripcion,
+            $inicio,
+            $fin,
+            $cufdActual
+        ) {
+            Emisor::whereKey($emisor->emiid)->lockForUpdate()->first();
+
+            $existenteTx = EventosSignificativo::activoDe($emisor->emiid, $puntoVenta->pvsuc, $puntoVenta->pvpdv)
+                ->lockForUpdate()
+                ->first();
+
+            if ($existenteTx) {
+                throw new Exception("Ya hay un evento significativo activo (#{$existenteTx->eveid}) para este punto de venta "
+                    . "(sucursal {$puntoVenta->pvsuc}, PDV {$puntoVenta->pvpdv}); no se puede registrar uno nuevo "
+                    . 'mientras el anterior no se resuelva.');
+            }
+
+            return EventosSignificativo::create([
+                'emiid'       => $emisor->emiid,
+                'evesuc'      => $puntoVenta->pvsuc,
+                'evepdv'      => $puntoVenta->pvpdv,
+                'evecod'      => $codigoMotivo,
+                'evedesc'     => $descripcion,
+                'eveini'      => $inicio,
+                'evefin'      => $fin,
+                'evecufd'     => $cufdActual->scovalor,
+                'evecufdctrl' => $cufdActual->scocodctrl,
+                'eveest'      => EventosSignificativo::ESTADO_ACTIVO,
+            ]);
+        });
 
         try {
             $this->reconciliar($evento, $emisor);
@@ -134,149 +135,158 @@ class ContingenciaService
 
     /**
      * Cierra el evento activo, lo registra ante el SIAT y envía el paquete
-     * con todas las facturas acopladas. Se llama cuando se detecta que la
-     * conexión volvió (una factura logró emitirse online normalmente).
-     *
-     * Devuelve true solo si de verdad se avanzó (registro y/o envío del
-     * paquete confirmados por el SIAT) — false en cualquier salida
-     * temprana. No basta con "no lanzó excepción": antes esta función
-     * podía terminar sin hacer nada real y el llamador lo reportaba como
-     * éxito igual.
+     * con las facturas offline acopladas. Reanudable y protegido contra concurrencia.
      */
     public function reconciliar(EventosSignificativo $evento, Emisor $emisor): bool
     {
-        // whereNull('faccafc'): las transcritas de talón preimpreso van en
-        // un paquete aparte — ver enviarPaqueteCafc(). orderBy('facid'):
-        // orden determinístico — hace falta para que facnumeroarchivo (la
-        // posición dentro del .tar) sea reproducible al validar después.
-        $facturas = $evento->facturas()->where('facsiatest', Factura::SIAT_OFFLINE)
-            ->whereNull('faccafc')
-            ->orderBy('facid')
-            ->get();
-
-        $siat = new SiatService($emisor, $evento->evesuc, $evento->evepdv);
-
-        $cuis = $siat->getActiveCuis();
-        if (!$cuis) {
-            Log::error("Contingencia emisor {$emisor->eminit}: sin CUIS para reconciliar evento {$evento->eveid}.");
+        $lock = Cache::lock("siat:reconciliar:evento:{$evento->eveid}", 120);
+        if (!$lock->get()) {
+            Log::info("Contingencia emisor {$emisor->eminit}: evento {$evento->eveid} ya está siendo reconciliado por otro proceso.");
             return false;
         }
 
-        $cufdActual = $siat->getActiveCufd();
-        if (!$cufdActual) {
-            Log::error("Contingencia emisor {$emisor->eminit}: sin CUFD vigente para reconciliar evento {$evento->eveid}.");
-            return false;
-        }
+        try {
+            $evento->refresh();
 
-        $registradoAhora = false;
-
-        // Reanudable: si ya se registró el evento ante el SIAT en un intento
-        // previo (p. ej. el envío del paquete falló después), no se vuelve
-        // a registrar — solo se reintenta el empaquetado y envío.
-        if ($evento->evecodrec) {
-            Log::info("Contingencia emisor {$emisor->eminit}: evento {$evento->eveid} ya registrado (codigoRecepcion={$evento->evecodrec}), reintentando solo el envío del paquete.");
-        } else {
-            $inicio = $evento->eveini;
-            // Sin facturas offline "normales" (ej. un evento manual
-            // puramente CAFC, ver registrarManual()), evefin ya viene
-            // provisto de antemano; si tampoco hay eso, now() como último
-            // recurso.
-            $fin = $facturas->max('fachora') ?? $evento->evefin ?? now();
-
-            // El SIAT rechaza un evento con duración cero (rango de fechas
-            // inválido) — pasa con eventos de una sola factura, donde
-            // inicio y fin serían el mismo instante exacto.
-            if ($fin->lessThanOrEqualTo($inicio)) {
-                $fin = $inicio->copy()->addSecond();
-            }
-
-            $registro = $siat->registrarEventoSignificativo(
-                $cuis,
-                $cufdActual->scovalor,
-                $evento->evecod,
-                $evento->evedesc,
-                $inicio,
-                $fin,
-                $evento->evecufd
-            );
-
-            if (!($registro['success'] ?? false)) {
-                Log::error("Contingencia emisor {$emisor->eminit}: no se pudo registrar el evento {$evento->eveid} ante el SIAT. "
-                    . ($registro['mensaje'] ?? ''));
+            if ($evento->evecodrec && $evento->evecodrecpaq) {
                 return false;
             }
 
-            $evento->update([
-                'eveest'    => EventosSignificativo::ESTADO_CERRADO,
-                'evefin'    => $fin,
-                'evecodrec' => $registro['codigoRecepcion'],
-            ]);
-            $registradoAhora = true;
-        }
+            $facturas = $evento->facturas()
+                ->where('facsiatest', Factura::SIAT_OFFLINE)
+                ->whereNull('faccafc')
+                ->orderBy('facid')
+                ->get();
 
-        if ($facturas->isEmpty()) {
-            // Nada que empaquetar en el canal normal — puede ser un evento
-            // puramente CAFC (registrarManual() sin facturas offline
-            // "normales" acopladas). El registro en sí ya es avance real
-            // si se acaba de hacer en esta corrida. OJO: si ya estaba
-            // registrado de antes, este evento se sigue viendo como
-            // "pendiente de envío" (evecodrecpaq nunca se setea porque no
-            // hay nada que empaquetar acá) y el ciclo normal lo va a seguir
-            // reintentando sin efecto — inocuo, pero no se resuelve solo.
-            return $registradoAhora;
-        }
+            $siat = $this->crearSiatService($emisor, $evento->evesuc, $evento->evepdv);
 
-        // --- Empaquetar y enviar ---
-        $paquete = [];
-        $primeraFactura = null;
-        $numeroArchivo = 0;
-        foreach ($facturas as $factura) {
-            if (!$factura->facxmlpath || !Storage::disk('local')->exists($factura->facxmlpath)) {
-                Log::error("Contingencia: factura #{$factura->facnro} sin XML offline guardado, se omite del paquete.");
-                continue;
+            $cuis = $siat->getActiveCuis();
+            if (!$cuis) {
+                Log::error("Contingencia emisor {$emisor->eminit}: sin CUIS para reconciliar evento {$evento->eveid}.");
+                return false;
             }
-            $numeroArchivo++;
-            $factura->update(['facnumeroarchivo' => $numeroArchivo]);
-            $xml = gzdecode(Storage::disk('local')->get($factura->facxmlpath));
-            $paquete[] = ['cuf' => $factura->faccuf, 'xml' => $xml];
-            $primeraFactura ??= $factura;
+
+            $cufdActual = $siat->getActiveCufd();
+            if (!$cufdActual) {
+                Log::error("Contingencia emisor {$emisor->eminit}: sin CUFD vigente para reconciliar evento {$evento->eveid}.");
+                return false;
+            }
+
+            $registradoAhora = false;
+
+            if ($evento->evecodrec) {
+                Log::info("Contingencia emisor {$emisor->eminit}: evento {$evento->eveid} ya registrado (codigoRecepcion={$evento->evecodrec}), reintentando solo el envío del paquete.");
+            } else {
+                $inicio = $evento->eveini;
+                $fin = $facturas->max('fachora') ?? $evento->evefin ?? now();
+
+                if ($fin->lessThanOrEqualTo($inicio)) {
+                    $fin = $inicio->copy()->addSecond();
+                }
+
+                $registro = $siat->registrarEventoSignificativo(
+                    $cuis,
+                    $cufdActual->scovalor,
+                    $evento->evecod,
+                    $evento->evedesc,
+                    $inicio,
+                    $fin,
+                    $evento->evecufd
+                );
+
+                if (!($registro['success'] ?? false)) {
+                    Log::error("Contingencia emisor {$emisor->eminit}: no se pudo registrar el evento {$evento->eveid} ante el SIAT. "
+                        . ($registro['mensaje'] ?? ''));
+                    return false;
+                }
+
+                $evento->update([
+                    'eveest'    => EventosSignificativo::ESTADO_CERRADO,
+                    'evefin'    => $fin,
+                    'evecodrec' => $registro['codigoRecepcion'],
+                ]);
+                $registradoAhora = true;
+            }
+
+            if ($facturas->isEmpty()) {
+                return $registradoAhora;
+            }
+
+            // Advertir si existen sectores/tipos mezclados o se excede el tope de 500 facturas del SIN.
+            $combinaciones = $facturas
+                ->map(fn (Factura $f) => ((int) ($f->facdocsec ?? Factura::SECTOR_COMPRA_VENTA)) . ':' . ((int) ($f->factipfac ?? Factura::TIPO_CON_CREDITO_FISCAL)))
+                ->unique();
+
+            if ($combinaciones->count() > 1) {
+                Log::warning("Contingencia emisor {$emisor->eminit}: evento {$evento->eveid} mezcla múltiples sectores/tipos ({$combinaciones->implode(', ')}) en un mismo paquete offline.");
+            }
+
+            if ($facturas->count() > self::MAX_FACTURAS_POR_PAQUETE) {
+                Log::warning("Contingencia emisor {$emisor->eminit}: evento {$evento->eveid} tiene {$facturas->count()} facturas offline (supera el límite SIN de " . self::MAX_FACTURAS_POR_PAQUETE . " por paquete).");
+            }
+
+            // --- Empaquetar solo facturas con XML legible ---
+            $paquete      = [];
+            $empaquetadas = [];
+            $primeraFactura = null;
+
+            foreach ($facturas as $factura) {
+                $xml = $this->leerXmlFactura($factura, 'Contingencia');
+                if ($xml === null) {
+                    continue;
+                }
+
+                $paquete[]      = ['cuf' => $factura->faccuf, 'xml' => $xml];
+                $empaquetadas[] = $factura;
+                $primeraFactura ??= $factura;
+            }
+
+            if (empty($paquete)) {
+                Log::error("Contingencia emisor {$emisor->eminit}: evento {$evento->eveid} registrado pero sin XML válidos para empaquetar.");
+                return false;
+            }
+
+            $builder = new SiatOfflinePackageBuilder();
+            $armado  = $builder->construir($paquete);
+
+            $envio = $siat->enviarPaqueteOffline(
+                $cuis,
+                $cufdActual->scovalor,
+                $armado['archivo'],
+                now()->format('Y-m-d\TH:i:s.v'),
+                $armado['hash'],
+                $armado['cantidad'],
+                (string) $evento->evecodrec,
+                null,
+                (int) ($primeraFactura?->facdocsec ?? Factura::SECTOR_COMPRA_VENTA),
+                Factura::EMISION_OFFLINE,
+                (int) ($primeraFactura?->factipfac ?? Factura::TIPO_CON_CREDITO_FISCAL)
+            );
+
+            if (($envio['status'] ?? null) !== 'received') {
+                Log::error("Contingencia emisor {$emisor->eminit}: paquete del evento {$evento->eveid} no fue recibido. "
+                    . ($envio['mensaje'] ?? ''));
+                return false;
+            }
+
+            DB::transaction(function () use ($evento, $envio, $empaquetadas) {
+                $evento->update(['evecodrecpaq' => $envio['codigoRecepcion']]);
+
+                foreach ($empaquetadas as $indice => $factura) {
+                    $factura->update([
+                        'facnumeroarchivo' => $indice + 1,
+                        'facsiatest'       => Factura::SIAT_EMPAQUETADA,
+                    ]);
+                }
+            });
+
+            Log::info("Contingencia emisor {$emisor->eminit}: evento {$evento->eveid} reconciliado, "
+                . "paquete {$envio['codigoRecepcion']} enviado con {$armado['cantidad']} factura(s).");
+
+            return true;
+        } finally {
+            $lock->release();
         }
-
-        if (empty($paquete)) {
-            Log::error("Contingencia emisor {$emisor->eminit}: evento {$evento->eveid} registrado pero sin XML válidos para empaquetar.");
-            return false;
-        }
-
-        $builder = new SiatOfflinePackageBuilder();
-        $armado  = $builder->construir($paquete);
-
-        $envio = $siat->enviarPaqueteOffline(
-            $cuis,
-            $cufdActual->scovalor,
-            $armado['archivo'],
-            now()->format('Y-m-d\TH:i:s.v'),
-            $armado['hash'],
-            $armado['cantidad'],
-            (string) $evento->evecodrec,
-            null,
-            (int) ($primeraFactura?->facdocsec ?? Factura::SECTOR_COMPRA_VENTA),
-            Factura::EMISION_OFFLINE,
-            (int) ($primeraFactura?->factipfac ?? Factura::TIPO_CON_CREDITO_FISCAL)
-        );
-
-        if (($envio['status'] ?? null) !== 'received') {
-            Log::error("Contingencia emisor {$emisor->eminit}: paquete del evento {$evento->eveid} no fue recibido. "
-                . ($envio['mensaje'] ?? ''));
-            return false;
-        }
-
-        $evento->update(['evecodrecpaq' => $envio['codigoRecepcion']]);
-        $facturas->each(fn (Factura $f) => $f->update(['facsiatest' => Factura::SIAT_EMPAQUETADA]));
-
-        Log::info("Contingencia emisor {$emisor->eminit}: evento {$evento->eveid} reconciliado, "
-            . "paquete {$envio['codigoRecepcion']} enviado con {$armado['cantidad']} factura(s).");
-
-        return true;
     }
 
     /**
@@ -286,20 +296,17 @@ class ContingenciaService
     public function validar(EventosSignificativo $evento, Emisor $emisor): string
     {
         if (!$evento->evecodrecpaq) {
-            throw new \Exception("El evento {$evento->eveid} no tiene un paquete enviado que validar.");
+            throw new Exception("El evento {$evento->eveid} no tiene un paquete enviado que validar.");
         }
 
-        $siat = new SiatService($emisor, $evento->evesuc, $evento->evepdv);
+        $siat = $this->crearSiatService($emisor, $evento->evesuc, $evento->evepdv);
         $cuis = $siat->getActiveCuis();
         $cufd = $siat->getActiveCufd();
 
         if (!$cuis || !$cufd) {
-            throw new \Exception('Sin CUIS/CUFD vigente para validar el paquete.');
+            throw new Exception('Sin CUIS/CUFD vigente para validar el paquete.');
         }
 
-        // whereNull('faccafc'): el paquete CAFC (si existe) es uno aparte,
-        // con su propio codigoRecepcion — ver validarCafc(). No hay que
-        // confundir el resultado de uno con las facturas del otro.
         $facturas = Factura::where('faceveid', $evento->eveid)
             ->where('facsiatest', Factura::SIAT_EMPAQUETADA)
             ->whereNull('faccafc')
@@ -323,16 +330,6 @@ class ContingenciaService
 
     /**
      * Aplica el resultado de validación a las facturas de un paquete.
-     *
-     * Si el estado agregado es 'rejected' pero el SIAT mandó mensajesList
-     * con numeroArchivo (posición dentro del .tar, ver
-     * Factura::facnumeroarchivo), se usa ese detalle para NO tumbar
-     * documentos que en realidad no tuvieron un error real — solo el/los
-     * marcados ahí se rechazan, el resto queda aceptado. Sin ese detalle
-     * granular (mensajesList vacío), se mantiene el comportamiento
-     * conservador anterior: rechazar el paquete completo. No está
-     * confirmado en vivo que el SIAT realmente distinga documentos dentro
-     * de un paquete rechazado — este es el fallback seguro mientras tanto.
      */
     private function aplicarResultadoValidacion($facturas, array $resultado, NotificacionFacturaService $notificacion): void
     {
@@ -351,16 +348,11 @@ class ContingenciaService
                     ->unique();
 
                 if ($archivosConError->isEmpty()) {
-                    // Sin detalle granular real: rechazar todo el paquete,
-                    // como antes.
                     $facturas->each(fn (Factura $f) => $f->update(['facsiatest' => Factura::SIAT_RECHAZADA]));
                     break;
                 }
 
                 $facturas->each(function (Factura $f) use ($archivosConError, $notificacion) {
-                    // Sin facnumeroarchivo (dato no registrado) se rechaza
-                    // por seguridad — no hay forma de confirmar que este
-                    // documento puntual no fue uno de los marcados.
                     if ($f->facnumeroarchivo === null || $archivosConError->contains($f->facnumeroarchivo)) {
                         $f->update(['facsiatest' => Factura::SIAT_RECHAZADA]);
                         return;
@@ -370,128 +362,149 @@ class ContingenciaService
                 });
                 break;
 
-            // 'observed' / 'processing': se deja igual, hay que reintentar la validación después.
+            // 'observed' / 'processing' / 'offline': se dejan en empaquetada para reintentar después.
         }
     }
 
     /**
-     * Empaqueta y envía las facturas CAFC (transcritas de talones
-     * preimpresos) acopladas a un evento YA REGISTRADO ante el SIAT — el
-     * paquete CAFC referencia el mismo codigoEvento, pero es un envío
-     * separado del offline normal porque el campo `cafc` vive a nivel de
-     * paquete completo, no por factura (ver SiatService::enviarPaqueteOffline).
-     *
-     * Se puede llamar varias veces mientras se van transcribiendo más
-     * facturas dentro de la ventana de 72h: cada corrida arma un
-     * PaqueteCafc NUEVO solo con las que todavía no se enviaron
-     * (facsiatest = 'offline'). Un evento puede terminar con varios
-     * PaqueteCafc — cada uno se valida por separado (ver validarCafc()).
+     * Empaqueta y envía las facturas CAFC pendientes acopladas a un evento
+     * YA REGISTRADO. Agrupa por (código CAFC, sector, tipo factura) y divide
+     * en lotes de hasta 500 facturas conforme al límite del SIN.
      */
     public function enviarPaqueteCafc(EventosSignificativo $evento, Emisor $emisor): bool
     {
-        if (!$evento->evecodrec) {
-            Log::error("Contingencia CAFC emisor {$emisor->eminit}: evento {$evento->eveid} todavía no está registrado ante el SIAT, no se puede enviar el paquete CAFC.");
+        $lock = Cache::lock("siat:paquete-cafc:evento:{$evento->eveid}", 120);
+        if (!$lock->get()) {
+            Log::info("Contingencia CAFC emisor {$emisor->eminit}: evento {$evento->eveid} ya está enviando paquete CAFC en otro proceso.");
             return false;
         }
 
-        $facturas = Factura::where('faceveid', $evento->eveid)
-            ->where('facsiatest', Factura::SIAT_OFFLINE)
-            ->whereNotNull('faccafc')
-            ->orderBy('facid')
-            ->get();
+        try {
+            $evento->refresh();
 
-        if ($facturas->isEmpty()) {
-            return false;
-        }
-
-        $siat = new SiatService($emisor, $evento->evesuc, $evento->evepdv);
-
-        $cuis = $siat->getActiveCuis();
-        $cufdActual = $siat->getActiveCufd();
-        if (!$cuis || !$cufdActual) {
-            Log::error("Contingencia CAFC emisor {$emisor->eminit}: sin CUIS/CUFD vigente para enviar el paquete del evento {$evento->eveid}.");
-            return false;
-        }
-
-        $paquete = [];
-        $primeraFactura = null;
-        foreach ($facturas as $factura) {
-            if (!$factura->facxmlpath || !Storage::disk('local')->exists($factura->facxmlpath)) {
-                Log::error("Contingencia CAFC: factura #{$factura->facnro} sin XML guardado, se omite del paquete.");
-                continue;
+            if (!$evento->evecodrec) {
+                Log::error("Contingencia CAFC emisor {$emisor->eminit}: evento {$evento->eveid} todavía no está registrado ante el SIAT, no se puede enviar el paquete CAFC.");
+                return false;
             }
-            $paquete[] = ['cuf' => $factura->faccuf, 'xml' => gzdecode(Storage::disk('local')->get($factura->facxmlpath))];
-            $primeraFactura ??= $factura;
-        }
 
-        if (empty($paquete)) {
-            Log::error("Contingencia CAFC emisor {$emisor->eminit}: evento {$evento->eveid} sin XML válidos para empaquetar.");
-            return false;
-        }
+            $facturas = Factura::where('faceveid', $evento->eveid)
+                ->where('facsiatest', Factura::SIAT_OFFLINE)
+                ->whereNotNull('faccafc')
+                ->orderBy('facid')
+                ->get();
 
-        $builder = new SiatOfflinePackageBuilder();
-        $armado  = $builder->construir($paquete);
-
-        $envio = $siat->enviarPaqueteOffline(
-            $cuis,
-            $cufdActual->scovalor,
-            $armado['archivo'],
-            now()->format('Y-m-d\TH:i:s.v'),
-            $armado['hash'],
-            $armado['cantidad'],
-            (string) $evento->evecodrec,
-            $primeraFactura->faccafc,
-            (int) ($primeraFactura->facdocsec ?? Factura::SECTOR_COMPRA_VENTA),
-            Factura::EMISION_OFFLINE,
-            (int) ($primeraFactura->factipfac ?? Factura::TIPO_CON_CREDITO_FISCAL)
-        );
-
-        if (($envio['status'] ?? null) !== 'received') {
-            Log::error("Contingencia CAFC emisor {$emisor->eminit}: paquete del evento {$evento->eveid} no fue recibido. "
-                . ($envio['mensaje'] ?? ''));
-            return false;
-        }
-
-        $paqueteCafc = PaqueteCafc::create([
-            'eveid'       => $evento->eveid,
-            'paqcodrec'   => $envio['codigoRecepcion'],
-            'paqcantidad' => $armado['cantidad'],
-        ]);
-
-        $numeroArchivo = 0;
-        foreach ($facturas as $factura) {
-            if (!$factura->facxmlpath || !Storage::disk('local')->exists($factura->facxmlpath)) {
-                continue; // ya logueado arriba; no formó parte del paquete enviado.
+            if ($facturas->isEmpty()) {
+                return false;
             }
-            $numeroArchivo++;
-            $factura->update([
-                'facsiatest'       => Factura::SIAT_EMPAQUETADA,
-                'facnumeroarchivo' => $numeroArchivo,
-                'facpaquetecafcid' => $paqueteCafc->paqid,
-            ]);
+
+            $siat = $this->crearSiatService($emisor, $evento->evesuc, $evento->evepdv);
+
+            $cuis = $siat->getActiveCuis();
+            $cufdActual = $siat->getActiveCufd();
+            if (!$cuis || !$cufdActual) {
+                Log::error("Contingencia CAFC emisor {$emisor->eminit}: sin CUIS/CUFD vigente para enviar el paquete del evento {$evento->eveid}.");
+                return false;
+            }
+
+            $grupos = $facturas->groupBy(fn (Factura $f) => implode('|', [
+                $f->faccafc,
+                (int) ($f->facdocsec ?? Factura::SECTOR_COMPRA_VENTA),
+                (int) ($f->factipfac ?? Factura::TIPO_CON_CREDITO_FISCAL),
+            ]));
+
+            $builder = new SiatOfflinePackageBuilder();
+            $algunEnviado = false;
+
+            foreach ($grupos as $grupo) {
+                foreach ($grupo->chunk(self::MAX_FACTURAS_POR_PAQUETE) as $lote) {
+                    $paquete        = [];
+                    $empaquetadas   = [];
+                    $primeraFactura = null;
+
+                    foreach ($lote as $factura) {
+                        $xml = $this->leerXmlFactura($factura, 'Contingencia CAFC');
+                        if ($xml === null) {
+                            continue;
+                        }
+
+                        $paquete[]      = ['cuf' => $factura->faccuf, 'xml' => $xml];
+                        $empaquetadas[] = $factura;
+                        $primeraFactura ??= $factura;
+                    }
+
+                    if (empty($paquete) || !$primeraFactura) {
+                        Log::error("Contingencia CAFC emisor {$emisor->eminit}: lote del evento {$evento->eveid} sin XML válidos para empaquetar.");
+                        continue;
+                    }
+
+                    $armado = $builder->construir($paquete);
+
+                    $envio = $siat->enviarPaqueteOffline(
+                        $cuis,
+                        $cufdActual->scovalor,
+                        $armado['archivo'],
+                        now()->format('Y-m-d\TH:i:s.v'),
+                        $armado['hash'],
+                        $armado['cantidad'],
+                        (string) $evento->evecodrec,
+                        $primeraFactura->faccafc,
+                        (int) ($primeraFactura->facdocsec ?? Factura::SECTOR_COMPRA_VENTA),
+                        Factura::EMISION_OFFLINE,
+                        (int) ($primeraFactura->factipfac ?? Factura::TIPO_CON_CREDITO_FISCAL)
+                    );
+
+                    if (($envio['status'] ?? null) !== 'received') {
+                        Log::error("Contingencia CAFC emisor {$emisor->eminit}: paquete del evento {$evento->eveid} no fue recibido. "
+                            . ($envio['mensaje'] ?? ''));
+                        continue;
+                    }
+
+                    $paqueteCafc = DB::transaction(function () use ($evento, $envio, $armado, $empaquetadas) {
+                        $paqueteCafc = PaqueteCafc::create([
+                            'eveid'       => $evento->eveid,
+                            'paqcodrec'   => $envio['codigoRecepcion'],
+                            'paqcantidad' => $armado['cantidad'],
+                        ]);
+
+                        foreach ($empaquetadas as $indice => $factura) {
+                            $factura->update([
+                                'facsiatest'       => Factura::SIAT_EMPAQUETADA,
+                                'facnumeroarchivo' => $indice + 1,
+                                'facpaquetecafcid' => $paqueteCafc->paqid,
+                            ]);
+                        }
+
+                        return $paqueteCafc;
+                    });
+
+                    $algunEnviado = true;
+                    Log::info("Contingencia CAFC emisor {$emisor->eminit}: evento {$evento->eveid}, "
+                        . "paquete CAFC #{$paqueteCafc->paqid} ({$envio['codigoRecepcion']}) enviado con {$armado['cantidad']} factura(s).");
+                }
+            }
+
+            return $algunEnviado;
+        } finally {
+            $lock->release();
         }
-
-        Log::info("Contingencia CAFC emisor {$emisor->eminit}: evento {$evento->eveid}, "
-            . "paquete CAFC #{$paqueteCafc->paqid} ({$envio['codigoRecepcion']}) enviado con {$armado['cantidad']} factura(s).");
-
-        return true;
     }
 
     /**
-     * Consulta el resultado de validación de un paquete CAFC puntual
-     * (separado del paquete offline normal y de los demás paquetes CAFC del
-     * mismo evento, ver enviarPaqueteCafc()).
+     * Consulta el resultado de validación de un paquete CAFC puntual.
      */
     public function validarCafc(PaqueteCafc $paqueteCafc, Emisor $emisor): string
     {
         $evento = $paqueteCafc->evento;
+        if (!$evento) {
+            throw new Exception("El paquete CAFC #{$paqueteCafc->paqid} no tiene un evento significativo asociado.");
+        }
 
-        $siat = new SiatService($emisor, $evento->evesuc, $evento->evepdv);
+        $siat = $this->crearSiatService($emisor, $evento->evesuc, $evento->evepdv);
         $cuis = $siat->getActiveCuis();
         $cufd = $siat->getActiveCufd();
 
         if (!$cuis || !$cufd) {
-            throw new \Exception('Sin CUIS/CUFD vigente para validar el paquete CAFC.');
+            throw new Exception('Sin CUIS/CUFD vigente para validar el paquete CAFC.');
         }
 
         $facturas = $paqueteCafc->facturas()
@@ -511,12 +524,37 @@ class ContingenciaService
 
         $this->aplicarResultadoValidacion($facturas, $resultado, new NotificacionFacturaService());
 
-        // 'observed'/'processing' se dejan sin resolver — se reintenta
-        // después. Solo un estado final marca el paquete como resuelto.
         if (in_array($resultado['status'], ['accepted', 'rejected'], true)) {
             $paqueteCafc->update(['paqestado' => $resultado['status']]);
         }
 
         return $resultado['status'];
+    }
+
+    private function leerXmlFactura(Factura $factura, string $contexto): ?string
+    {
+        if (!$factura->facxmlpath || !Storage::disk('local')->exists($factura->facxmlpath)) {
+            Log::error("{$contexto}: factura #{$factura->facnro} sin XML guardado, se omite del paquete.");
+            return null;
+        }
+
+        $contenido = Storage::disk('local')->get($factura->facxmlpath);
+        $xml = is_string($contenido) ? @gzdecode($contenido) : false;
+
+        if (!is_string($xml) || $xml === '') {
+            Log::error("{$contexto}: factura #{$factura->facnro} tiene XML corrupto o ilegible ({$factura->facxmlpath}), se omite del paquete.");
+            return null;
+        }
+
+        return $xml;
+    }
+
+    private function crearSiatService(Emisor $emisor, int $branchCode, int $posCode): SiatService
+    {
+        return app()->makeWith(SiatService::class, [
+            'emisor'     => $emisor,
+            'branchCode' => $branchCode,
+            'posCode'    => $posCode,
+        ]);
     }
 }

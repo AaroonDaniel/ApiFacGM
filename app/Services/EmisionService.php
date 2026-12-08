@@ -15,6 +15,7 @@ use App\Models\Secuencia;
 use App\Models\SiatCodigo;
 use App\Models\TipoDocumentoIdentidad;
 use App\Models\TipoDocumentoSector;
+use App\Jobs\ReconciliarContingenciaJob;
 use App\Models\UnidadMedida;
 use Exception;
 use Illuminate\Database\QueryException;
@@ -275,11 +276,9 @@ class EmisionService
                 $eventoPendiente = EventosSignificativo::pendienteDeEnvio($emisor->emiid, $puntoVenta->pvsuc, $puntoVenta->pvpdv)->first();
                 if ($eventoPendiente) {
                     try {
-                        if (!$contingencia->reconciliar($eventoPendiente, $emisor)) {
-                            Log::warning("Reconciliación automática del evento {$eventoPendiente->eveid} no se completó — ver log anterior para el motivo.");
-                        }
+                        ReconciliarContingenciaJob::dispatch($eventoPendiente->eveid);
                     } catch (Throwable $e) {
-                        Log::error("Reconciliación del evento {$eventoPendiente->eveid} falló: " . $e->getMessage());
+                        Log::error("No se pudo encolar reconciliación del evento {$eventoPendiente->eveid}: " . $e->getMessage());
                     }
                 }
                 break;

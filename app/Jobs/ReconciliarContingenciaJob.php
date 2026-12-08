@@ -11,6 +11,7 @@ use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\Middleware\WithoutOverlapping;
 use Illuminate\Queue\SerializesModels;
+use Illuminate\Support\Facades\Log;
 
 class ReconciliarContingenciaJob implements ShouldQueue
 {
@@ -41,10 +42,19 @@ class ReconciliarContingenciaJob implements ShouldQueue
         }
 
         $emisor = Emisor::find($evento->emiid);
-        if (!$emisor) {
+        if (!$emisor || !$emisor->emiest) {
             return;
         }
 
-        $contingenciaService->reconciliar($evento, $emisor);
+        $ok = $contingenciaService->reconciliar($evento, $emisor);
+
+        if (!$ok && EventosSignificativo::necesitaReconciliacionNormal()->whereKey($evento->eveid)->exists()) {
+            $intento = max(1, (int) $this->attempts());
+            if ($intento < $this->tries) {
+                $retraso = $this->backoff()[$intento - 1] ?? 60;
+                Log::warning("ReconciliarContingenciaJob: evento {$evento->eveid} no completado en intento {$intento}, reintentando en {$retraso}s.");
+                $this->release($retraso);
+            }
+        }
     }
 }

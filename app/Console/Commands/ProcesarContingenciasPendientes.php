@@ -12,14 +12,9 @@ use Illuminate\Support\Facades\Log;
 use Throwable;
 
 /**
- * Corre periódicamente (ver routes/console.php) para no depender de que
- * llegue una factura nueva para reconciliar una contingencia o validar un
- * paquete ya enviado. Sin esto, un emisor de bajo volumen podría quedarse
- * con facturas offline sin regularizar por días.
- *
- * Reutiliza ContingenciaService::reconciliar()/validar() tal cual, que ya
- * son reanudables (ver su docblock) — correr este comando varias veces
- * seguidas es seguro, no duplica trabajo.
+ * Corre periódicamente (ver routes/console.php) para reconciliar eventos
+ * pendientes, validar paquetes enviados y gestionar paquetes CAFC sin
+ * depender de que llegue una factura nueva.
  */
 class ProcesarContingenciasPendientes extends Command
 {
@@ -37,40 +32,37 @@ class ProcesarContingenciasPendientes extends Command
         return self::SUCCESS;
     }
 
-    /**
-     * Eventos activos o cerrados sin paquete enviado: si el emisor ya tiene
-     * conexión con el SIAT, se reconcilian (registrar evento + empaquetar +
-     * enviar). Si sigue caído, se omiten hasta la próxima corrida.
-     */
     private function reconciliarPendientes(ContingenciaService $contingencia): void
     {
-        // necesitaReconciliacionNormal(): excluye eventos puramente CAFC
-        // (ContingenciaService::registrarManual() sin facturas offline
-        // "normales") que ya se registraron y no tienen nada que empaquetar
-        // en este canal — sin este filtro, quedarían reintentándose sin
-        // efecto en cada corrida, para siempre.
-        $eventos = EventosSignificativo::necesitaReconciliacionNormal()->get();
+        $eventos = EventosSignificativo::necesitaReconciliacionNormal()
+            ->with('emisor')
+            ->get();
+
+        $comunicacionPorEmisor = [];
 
         foreach ($eventos as $evento) {
             $emisor = $evento->emisor;
-            if (!$emisor) {
+            if (!$emisor || !$emisor->emiest) {
                 continue;
             }
 
-            // El plazo normativo para terminar de enviar el paquete offline
-            // es 48h desde que se registró el evento (evefin). No hay
-            // remedio automático más allá de seguir reintentando — esto es
-            // solo para que alguien se entere y pueda intervenir a mano.
             if ($evento->excedioPlazoEnvioPaquete()) {
                 Log::critical("Emisor {$emisor->eminit}: evento {$evento->eveid} superó las "
                     . EventosSignificativo::LIMITE_HORAS_ENVIO_PAQUETE . "h para terminar de enviar el "
                     . "paquete offline (cerrado el {$evento->evefin}) — requiere intervención manual.");
             }
 
-            $siat = new SiatService($emisor);
-            $comunicacion = $siat->verifyCommunication();
+            if (!array_key_exists($emisor->emiid, $comunicacionPorEmisor)) {
+                $siat = app()->makeWith(SiatService::class, [
+                    'emisor'     => $emisor,
+                    'branchCode' => $evento->evesuc,
+                    'posCode'    => $evento->evepdv,
+                ]);
+                $comunicacion = $siat->verifyCommunication();
+                $comunicacionPorEmisor[$emisor->emiid] = (bool) ($comunicacion['success'] ?? false);
+            }
 
-            if (!($comunicacion['success'] ?? false)) {
+            if (!$comunicacionPorEmisor[$emisor->emiid]) {
                 $this->line("Emisor {$emisor->eminit}: evento {$evento->eveid} sigue sin conexión, se omite.");
                 continue;
             }
@@ -79,29 +71,27 @@ class ProcesarContingenciasPendientes extends Command
             try {
                 $ok = $contingencia->reconciliar($evento, $emisor);
                 if ($ok) {
-                    $this->info("  OK.");
+                    $this->info('  OK.');
                 } else {
-                    $this->error("  No se completó — revisar storage/logs/laravel.log para el motivo exacto.");
+                    $this->error('  No se completó — revisar storage/logs/laravel.log para el motivo exacto.');
                 }
             } catch (Throwable $e) {
-                $this->error("  Falló: " . $e->getMessage());
+                Log::error("siat:procesar-contingencias reconciliar evento {$evento->eveid} falló: " . $e->getMessage());
+                $this->error('  Falló: ' . $e->getMessage());
             }
         }
     }
 
-    /**
-     * Paquetes ya enviados (evecodrecpaq presente) cuyas facturas siguen en
-     * 'empaquetada': se consulta si el SIAT ya terminó de validarlos.
-     */
     private function validarPaquetesEnviados(ContingenciaService $contingencia): void
     {
         $eventos = EventosSignificativo::whereNotNull('evecodrecpaq')
             ->whereHas('facturas', fn ($q) => $q->where('facsiatest', Factura::SIAT_EMPAQUETADA)->whereNull('faccafc'))
+            ->with('emisor')
             ->get();
 
         foreach ($eventos as $evento) {
             $emisor = $evento->emisor;
-            if (!$emisor) {
+            if (!$emisor || !$emisor->emiest) {
                 continue;
             }
 
@@ -110,32 +100,25 @@ class ProcesarContingenciasPendientes extends Command
                 $status = $contingencia->validar($evento, $emisor);
                 $this->info("  Estado: {$status}");
             } catch (Throwable $e) {
-                $this->error("  Falló: " . $e->getMessage());
+                Log::error("siat:procesar-contingencias validar evento {$evento->eveid} falló: " . $e->getMessage());
+                $this->error('  Falló: ' . $e->getMessage());
             }
         }
     }
 
-    /**
-     * Facturas CAFC (transcritas de talón preimpreso) ya acopladas a un
-     * evento registrado, pero cuyo paquete CAFC todavía no se envió — se
-     * empaqueta y envía por separado del offline normal (ver
-     * ContingenciaService::enviarPaqueteCafc()).
-     */
     private function enviarPaquetesCafcPendientes(ContingenciaService $contingencia): void
     {
         $eventos = EventosSignificativo::whereNotNull('evecodrec')
             ->whereHas('facturas', fn ($q) => $q->where('facsiatest', Factura::SIAT_OFFLINE)->whereNotNull('faccafc'))
+            ->with('emisor')
             ->get();
 
         foreach ($eventos as $evento) {
             $emisor = $evento->emisor;
-            if (!$emisor) {
+            if (!$emisor || !$emisor->emiest) {
                 continue;
             }
 
-            // 72h desde que se registró el evento para terminar de enviar
-            // el paquete CAFC — ventana más amplia que el offline normal
-            // porque de por medio hay transcripción manual.
             if ($evento->excedioPlazoEnvioCafc()) {
                 Log::critical("Emisor {$emisor->eminit}: evento {$evento->eveid} superó las "
                     . EventosSignificativo::LIMITE_HORAS_ENVIO_CAFC . "h para terminar de enviar el "
@@ -147,24 +130,19 @@ class ProcesarContingenciasPendientes extends Command
                 $ok = $contingencia->enviarPaqueteCafc($evento, $emisor);
                 $this->info($ok ? '  OK.' : '  No se completó — revisar storage/logs/laravel.log.');
             } catch (Throwable $e) {
-                $this->error("  Falló: " . $e->getMessage());
+                Log::error("siat:procesar-contingencias enviarPaqueteCafc evento {$evento->eveid} falló: " . $e->getMessage());
+                $this->error('  Falló: ' . $e->getMessage());
             }
         }
     }
 
-    /**
-     * Paquetes CAFC ya enviados y todavía sin resolver (paqestado null):
-     * se consulta si el SIAT ya terminó de validar cada uno. Un evento
-     * puede tener varios — cada PaqueteCafc se valida por separado (ver
-     * ContingenciaService::enviarPaqueteCafc()).
-     */
     private function validarPaquetesCafcEnviados(ContingenciaService $contingencia): void
     {
         $paquetes = PaqueteCafc::pendienteDeValidar()->with('evento.emisor')->get();
 
         foreach ($paquetes as $paqueteCafc) {
             $emisor = $paqueteCafc->evento?->emisor;
-            if (!$emisor) {
+            if (!$emisor || !$emisor->emiest) {
                 continue;
             }
 
@@ -173,7 +151,8 @@ class ProcesarContingenciasPendientes extends Command
                 $status = $contingencia->validarCafc($paqueteCafc, $emisor);
                 $this->info("  Estado: {$status}");
             } catch (Throwable $e) {
-                $this->error("  Falló: " . $e->getMessage());
+                Log::error("siat:procesar-contingencias validarCafc paquete {$paqueteCafc->paqid} falló: " . $e->getMessage());
+                $this->error('  Falló: ' . $e->getMessage());
             }
         }
     }
