@@ -129,6 +129,7 @@ class EmisionService
                         'facdetsub'      => $subtotal,
                         'facdettipohab'  => $linea['codigo_tipo_habitacion'] ?? null,
                         'facdetdethuesp' => $this->normalizarDetalleHuespedes($linea['detalle_huespedes'] ?? null),
+                        'facdetextra'    => !empty($linea['datos_extra']) ? $linea['datos_extra'] : null,
                     ]);
                 }
 
@@ -395,6 +396,7 @@ class EmisionService
                     'facrefext'        => $datos['referencia_externa'] ?? null,
                     'faceveid'         => $evento->eveid,
                     'faccafc'          => $datos['codigo_cafc'],
+                    'facdatosextra'    => !empty($datos['datos_extra']) ? $datos['datos_extra'] : null,
                 ]);
 
                 foreach ($datos['detalle'] as $linea) {
@@ -411,6 +413,7 @@ class EmisionService
                         'facdetsub'      => $subtotal,
                         'facdettipohab'  => $linea['codigo_tipo_habitacion'] ?? null,
                         'facdetdethuesp' => $this->normalizarDetalleHuespedes($linea['detalle_huespedes'] ?? null),
+                        'facdetextra'    => !empty($linea['datos_extra']) ? $linea['datos_extra'] : null,
                     ]);
                 }
 
