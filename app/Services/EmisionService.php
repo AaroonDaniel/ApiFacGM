@@ -61,8 +61,12 @@ class EmisionService
 
         $this->validarCatalogos($emisor, $datos);
         $moneda = $this->resolverMoneda($datos);
-        $montoGiftCard = (float) ($datos['monto_gift_card'] ?? 0);
+        $montoGiftCard = round((float) ($datos['monto_gift_card'] ?? 0), 2);
         $this->validarGiftCard($datos['metodo_pago'], $montoGiftCard);
+        $descuentoAdicional = round((float) ($datos['descuento_adicional'] ?? 0), 2);
+
+        // Validar totales antes de abrir transacción y consumir secuencia.
+        $totales = $this->calcularTotales($datos['detalle'], $descuentoAdicional, $montoGiftCard);
 
         // -------- FASE 1: persistir --------
         try {
@@ -72,12 +76,13 @@ class EmisionService
                 $datos,
                 $moneda,
                 $montoGiftCard,
+                $descuentoAdicional,
+                $totales,
                 $codigoDocumentoSector,
                 $tipoFacturaDocumento
             ) {
                 $numero = $this->siguienteNumero($emisor, $puntoVenta, $codigoDocumentoSector);
-
-                $totales = $this->calcularTotales($datos['detalle'], $datos['descuento_adicional'] ?? 0, $montoGiftCard);
+                $ahora  = now();
 
                 $factura = Factura::create([
                     'emiid'            => $emisor->emiid,
@@ -92,9 +97,9 @@ class EmisionService
                     'faccantmay'       => $datos['cantidad_mayores'] ?? null,
                     'faccantmen'       => $datos['cantidad_menores'] ?? null,
                     'facfchingreso'    => $datos['fecha_ingreso_hospedaje'] ?? null,
-                    'facfch'           => now()->format('Y-m-d'),
-                    'fachora'          => now(),
-                    'facnomrazon'      => strtoupper($datos['cliente']['nombre_razon_social']),
+                    'facfch'           => $ahora->format('Y-m-d'),
+                    'fachora'          => $ahora,
+                    'facnomrazon'      => mb_strtoupper($datos['cliente']['nombre_razon_social'], 'UTF-8'),
                     'facnumdoc'        => $datos['cliente']['numero_documento'],
                     'factipodoc'       => $datos['cliente']['tipo_documento'],
                     'faccompl'         => $datos['cliente']['complemento'] ?? null,
@@ -103,7 +108,7 @@ class EmisionService
                     'facnrotarj'       => $datos['numero_tarjeta'] ?? null,
                     'facmonto'         => $totales['total'],
                     'facmontoiva'      => $totales['sujeto_iva'],
-                    'facdesc'          => $datos['descuento_adicional'] ?? 0,
+                    'facdesc'          => $descuentoAdicional,
                     'faccodexc'        => (int) ($datos['codigo_excepcion'] ?? 0),
                     'faccodmon'        => $moneda['codigo'],
                     'factipocambio'    => $moneda['tipo_cambio'],
@@ -113,10 +118,12 @@ class EmisionService
                     'facsisorig'       => $datos['sistema_origen'],
                     'facrefext'        => $datos['referencia_externa'] ?? null,
                     'facdatosextra'    => !empty($datos['datos_extra']) ? $datos['datos_extra'] : null,
-                    ]);
+                ]);
 
                 foreach ($datos['detalle'] as $linea) {
-                    $subtotal = ($linea['cantidad'] * $linea['precio_unitario']) - ($linea['descuento'] ?? 0);
+                    $descuentoLinea = isset($linea['descuento']) ? round((float) $linea['descuento'], 2) : null;
+                    $subtotal = round(((float) $linea['cantidad'] * (float) $linea['precio_unitario']) - ($descuentoLinea ?? 0), 2);
+
                     $factura->detalles()->create([
                         'facdetacteco'   => $linea['actividad_economica'],
                         'facdetprodsin'  => $linea['codigo_producto_sin'],
@@ -125,7 +132,7 @@ class EmisionService
                         'facdetcnt'      => $linea['cantidad'],
                         'facdetunimed'   => $linea['unidad_medida'],
                         'facdetprc'      => $linea['precio_unitario'],
-                        'facdetdscto'    => $linea['descuento'] ?? null,
+                        'facdetdscto'    => $descuentoLinea,
                         'facdetsub'      => $subtotal,
                         'facdettipohab'  => $linea['codigo_tipo_habitacion'] ?? null,
                         'facdetdethuesp' => $this->normalizarDetalleHuespedes($linea['detalle_huespedes'] ?? null),
@@ -136,7 +143,7 @@ class EmisionService
                 return $factura;
             });
         } catch (QueryException $e) {
-            if ($refExt && str_contains($e->getMessage(), 'facturas_dedup_unico')) {
+            if ($refExt && $this->esErrorDuplicado($e)) {
                 $existente = Factura::where('emiid', $emisor->emiid)
                     ->where('facsisorig', $datos['sistema_origen'])
                     ->where('facrefext', $refExt)
@@ -178,12 +185,7 @@ class EmisionService
         if ($eventoActivo) {
             $comunicacion = $siat->verifyCommunication();
             if (!($comunicacion['success'] ?? false)) {
-                if ($eventoActivo->excedioLimiteOffline()) {
-                    $factura->update(['facsiatest' => Factura::SIAT_ERROR]);
-                    Log::critical("Factura #{$factura->facnro}: evento {$eventoActivo->eveid} superó las "
-                        . EventosSignificativo::LIMITE_HORAS_OFFLINE . 'h de contingencia offline (inicio '
-                        . "{$eventoActivo->eveini}) — requiere facturación manual (CAFC), no se puede seguir "
-                        . 'emitiendo con este CUFD.');
+                if ($this->bloquearSiExcedioLimiteOffline($factura, $eventoActivo)) {
                     return;
                 }
 
@@ -197,6 +199,10 @@ class EmisionService
         $cufd = $siat->getActiveCufd();
 
         if (!$cufd instanceof SiatCodigo) {
+            if ($eventoActivo && $this->bloquearSiExcedioLimiteOffline($factura, $eventoActivo)) {
+                return;
+            }
+
             $ultimoConocido = SiatCodigo::where('emiid', $emisor->emiid)
                 ->where('scotipo', SiatCodigo::TIPO_CUFD)
                 ->where('scosuc', $puntoVenta->pvsuc)
@@ -279,6 +285,10 @@ class EmisionService
                 break;
 
             case 'offline':
+                if ($eventoActivo && $this->bloquearSiExcedioLimiteOffline($factura, $eventoActivo)) {
+                    return;
+                }
+
                 $builderOffline = new SiatXmlBuilder(
                     $factura,
                     $emisor,
@@ -345,22 +355,25 @@ class EmisionService
         $rango = $this->validarRangoCafc($emisor, $puntoVenta, $datos['codigo_cafc'], $datos['numero_factura']);
         $this->validarCatalogos($emisor, $datos);
         $moneda = $this->resolverMoneda($datos);
-        $montoGiftCard = (float) ($datos['monto_gift_card'] ?? 0);
+        $montoGiftCard = round((float) ($datos['monto_gift_card'] ?? 0), 2);
         $this->validarGiftCard($datos['metodo_pago'], $montoGiftCard);
+        $descuentoAdicional = round((float) ($datos['descuento_adicional'] ?? 0), 2);
+        $totales = $this->calcularTotales($datos['detalle'], $descuentoAdicional, $montoGiftCard);
 
         try {
             $factura = DB::transaction(function () use (
                 $emisor,
                 $puntoVenta,
                 $evento,
+                $rango,
                 $datos,
                 $moneda,
                 $montoGiftCard,
+                $descuentoAdicional,
+                $totales,
                 $codigoDocumentoSector,
                 $tipoFacturaDocumento
             ) {
-                $totales = $this->calcularTotales($datos['detalle'], $datos['descuento_adicional'] ?? 0, $montoGiftCard);
-
                 $factura = Factura::create([
                     'emiid'            => $emisor->emiid,
                     'facsuc'           => $puntoVenta->pvsuc,
@@ -376,7 +389,7 @@ class EmisionService
                     'facfchingreso'    => $datos['fecha_ingreso_hospedaje'] ?? null,
                     'facfch'           => $datos['fecha_emision']->format('Y-m-d'),
                     'fachora'          => $datos['fecha_emision'],
-                    'facnomrazon'      => strtoupper($datos['cliente']['nombre_razon_social']),
+                    'facnomrazon'      => mb_strtoupper($datos['cliente']['nombre_razon_social'], 'UTF-8'),
                     'facnumdoc'        => $datos['cliente']['numero_documento'],
                     'factipodoc'       => $datos['cliente']['tipo_documento'],
                     'faccompl'         => $datos['cliente']['complemento'] ?? null,
@@ -385,7 +398,7 @@ class EmisionService
                     'facnrotarj'       => $datos['numero_tarjeta'] ?? null,
                     'facmonto'         => $totales['total'],
                     'facmontoiva'      => $totales['sujeto_iva'],
-                    'facdesc'          => $datos['descuento_adicional'] ?? 0,
+                    'facdesc'          => $descuentoAdicional,
                     'faccodexc'        => (int) ($datos['codigo_excepcion'] ?? 0),
                     'faccodmon'        => $moneda['codigo'],
                     'factipocambio'    => $moneda['tipo_cambio'],
@@ -400,7 +413,9 @@ class EmisionService
                 ]);
 
                 foreach ($datos['detalle'] as $linea) {
-                    $subtotal = ($linea['cantidad'] * $linea['precio_unitario']) - ($linea['descuento'] ?? 0);
+                    $descuentoLinea = isset($linea['descuento']) ? round((float) $linea['descuento'], 2) : null;
+                    $subtotal = round(((float) $linea['cantidad'] * (float) $linea['precio_unitario']) - ($descuentoLinea ?? 0), 2);
+
                     $factura->detalles()->create([
                         'facdetacteco'   => $linea['actividad_economica'],
                         'facdetprodsin'  => $linea['codigo_producto_sin'],
@@ -409,7 +424,7 @@ class EmisionService
                         'facdetcnt'      => $linea['cantidad'],
                         'facdetunimed'   => $linea['unidad_medida'],
                         'facdetprc'      => $linea['precio_unitario'],
-                        'facdetdscto'    => $linea['descuento'] ?? null,
+                        'facdetdscto'    => $descuentoLinea,
                         'facdetsub'      => $subtotal,
                         'facdettipohab'  => $linea['codigo_tipo_habitacion'] ?? null,
                         'facdetdethuesp' => $this->normalizarDetalleHuespedes($linea['detalle_huespedes'] ?? null),
@@ -417,10 +432,15 @@ class EmisionService
                     ]);
                 }
 
+                $rangoBloqueado = RangoCafc::whereKey($rango->getKey())->lockForUpdate()->first();
+                if ($rangoBloqueado && ($rangoBloqueado->rcfultimo ?? 0) < $datos['numero_factura']) {
+                    $rangoBloqueado->update(['rcfultimo' => $datos['numero_factura']]);
+                }
+
                 return $factura;
             });
         } catch (QueryException $e) {
-            if ($refExt && str_contains($e->getMessage(), 'facturas_dedup_unico')) {
+            if ($refExt && $this->esErrorDuplicado($e)) {
                 $existente = Factura::where('emiid', $emisor->emiid)
                     ->where('facsisorig', $datos['sistema_origen'])
                     ->where('facrefext', $refExt)
@@ -432,10 +452,6 @@ class EmisionService
                 }
             }
             throw $e;
-        }
-
-        if (($rango->rcfultimo ?? 0) < $datos['numero_factura']) {
-            $rango->update(['rcfultimo' => $datos['numero_factura']]);
         }
 
         $this->construirXmlCafc($emisor, $puntoVenta, $factura);
@@ -532,6 +548,21 @@ class EmisionService
         $contingencia->acoplar($factura, $emisor, $cufdValor, $controlCode);
     }
 
+    private function bloquearSiExcedioLimiteOffline(Factura $factura, EventosSignificativo $eventoActivo): bool
+    {
+        if (!$eventoActivo->excedioLimiteOffline()) {
+            return false;
+        }
+
+        $factura->update(['facsiatest' => Factura::SIAT_ERROR]);
+        Log::critical("Factura #{$factura->facnro}: evento {$eventoActivo->eveid} superó las "
+            . EventosSignificativo::LIMITE_HORAS_OFFLINE . 'h de contingencia offline (inicio '
+            . "{$eventoActivo->eveini}) — requiere facturación manual (CAFC), no se puede seguir "
+            . 'emitiendo con este CUFD.');
+
+        return true;
+    }
+
     /**
      * Valida que el número de factura transcrito caiga dentro de un rango
      * CAFC autorizado y vigente para este emisor+punto de venta.
@@ -576,21 +607,37 @@ class EmisionService
             throw new Exception("Método de pago '{$datos['metodo_pago']}' no es un código válido del SIN.");
         }
 
+        $actividadesValidadas = [];
+        $productosValidados   = [];
+        $unidadesValidadas    = [];
+
         foreach ($datos['detalle'] as $linea) {
-            if (!Actividad::where('emiid', $emisor->emiid)->where('actcod', $linea['actividad_economica'])->where('actest', true)->exists()) {
-                throw new Exception("Actividad económica '{$linea['actividad_economica']}' no está habilitada para el emisor {$emisor->eminit}.");
+            $act = (string) $linea['actividad_economica'];
+            if (!isset($actividadesValidadas[$act])) {
+                if (!Actividad::where('emiid', $emisor->emiid)->where('actcod', $act)->where('actest', true)->exists()) {
+                    throw new Exception("Actividad económica '{$act}' no está habilitada para el emisor {$emisor->eminit}.");
+                }
+                $actividadesValidadas[$act] = true;
             }
 
-            if (!ProductoServicio::where('emiid', $emisor->emiid)
-                ->where('proactcod', $linea['actividad_economica'])
-                ->where('procodsin', $linea['codigo_producto_sin'])
-                ->exists()) {
-                throw new Exception("Código de producto SIN '{$linea['codigo_producto_sin']}' no está habilitado para "
-                    . "la actividad '{$linea['actividad_economica']}' del emisor {$emisor->eminit}.");
+            $prodKey = $act . '|' . $linea['codigo_producto_sin'];
+            if (!isset($productosValidados[$prodKey])) {
+                if (!ProductoServicio::where('emiid', $emisor->emiid)
+                    ->where('proactcod', $act)
+                    ->where('procodsin', $linea['codigo_producto_sin'])
+                    ->exists()) {
+                    throw new Exception("Código de producto SIN '{$linea['codigo_producto_sin']}' no está habilitado para "
+                        . "la actividad '{$act}' del emisor {$emisor->eminit}.");
+                }
+                $productosValidados[$prodKey] = true;
             }
 
-            if (!UnidadMedida::where('unicod', $linea['unidad_medida'])->exists()) {
-                throw new Exception("Unidad de medida '{$linea['unidad_medida']}' no es un código válido del SIN.");
+            $uni = (string) $linea['unidad_medida'];
+            if (!isset($unidadesValidadas[$uni])) {
+                if (!UnidadMedida::where('unicod', $linea['unidad_medida'])->exists()) {
+                    throw new Exception("Unidad de medida '{$linea['unidad_medida']}' no es un código válido del SIN.");
+                }
+                $unidadesValidadas[$uni] = true;
             }
         }
     }
@@ -610,7 +657,9 @@ class EmisionService
         $secuencia = Secuencia::where($filtro)->lockForUpdate()->first();
 
         if (!$secuencia) {
-            Secuencia::firstOrCreate($filtro, ['secultimo' => 0]);
+            Secuencia::query()->insertOrIgnore(array_merge($filtro, [
+                'secultimo' => 0,
+            ]));
             $secuencia = Secuencia::where($filtro)->lockForUpdate()->first();
         }
 
@@ -619,20 +668,36 @@ class EmisionService
 
         return $nuevoNumero;
     }
-    
+
     private function calcularTotales(array $detalle, float $descuentoAdicional, float $montoGiftCard = 0): array
     {
-        $total = 0;
-        foreach ($detalle as $linea) {
-            $total += ($linea['cantidad'] * $linea['precio_unitario']) - ($linea['descuento'] ?? 0);
+        $total = 0.0;
+
+        foreach ($detalle as $idx => $linea) {
+            $descuentoLinea = round((float) ($linea['descuento'] ?? 0), 2);
+            $subtotal = round(((float) $linea['cantidad'] * (float) $linea['precio_unitario']) - $descuentoLinea, 2);
+
+            if ($subtotal < 0) {
+                throw new Exception("El subtotal de la línea " . ($idx + 1) . " no puede ser negativo ({$subtotal}).");
+            }
+
+            $total = round($total + $subtotal, 2);
         }
-        $total -= $descuentoAdicional;
+
+        $total = round($total - $descuentoAdicional, 2);
+
+        if ($total <= 0) {
+            throw new Exception("El monto total de la factura debe ser mayor a 0 (calculado: {$total}).");
+        }
 
         if ($montoGiftCard > $total) {
             throw new Exception("El monto de gift card ({$montoGiftCard}) no puede superar el monto total de la factura ({$total}).");
         }
 
-        return ['total' => $total, 'sujeto_iva' => $total - $montoGiftCard];
+        return [
+            'total'      => $total,
+            'sujeto_iva' => round($total - $montoGiftCard, 2),
+        ];
     }
 
     /**
@@ -668,13 +733,21 @@ class EmisionService
         }
 
         $valido = MetodoPago::where('mpacod', $metodoPago)
-            ->where('mpadesc', 'like', '%GIFT%')
+            ->whereRaw('UPPER(mpadesc) LIKE ?', ['%GIFT%'])
             ->exists();
 
         if (!$valido) {
             throw new Exception("El monto de gift card solo es válido con un método de pago que incluya GIFT-CARD; "
                 . "el método de pago '{$metodoPago}' no corresponde.");
         }
+    }
+
+    private function esErrorDuplicado(QueryException $e): bool
+    {
+        $sqlState = (string) ($e->errorInfo[0] ?? $e->getCode());
+
+        return in_array($sqlState, ['23505', '23000'], true)
+            || str_contains($e->getMessage(), 'facturas_dedup_unico');
     }
 
     private function normalizarDetalleHuespedes(mixed $valor): ?array
@@ -693,7 +766,7 @@ class EmisionService
 
     private function guardarXml(string $gzip, Factura $factura): string
     {
-        $fileName = "factura_{$factura->facsuc}_{$factura->facpdv}_{$factura->facnro}_" . time() . ".xml.gz";
+        $fileName = "factura_e{$factura->emiid}_s{$factura->facdocsec}_{$factura->facsuc}_{$factura->facpdv}_{$factura->facnro}_{$factura->facid}.xml.gz";
         $path = "siat/facturas/{$fileName}";
         Storage::disk('local')->put($path, $gzip);
         return $path;
