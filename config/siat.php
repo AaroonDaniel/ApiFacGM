@@ -11,15 +11,15 @@ return [
 
     'qr_urls' => [
         Emisor::AMBIENTE_PRODUCCION => env('SIAT_QR_URL_PRODUCCION', 'https://siat.impuestos.gob.bo/consulta/QR'),
-        Emisor::AMBIENTE_PILOTO     => env('SIAT_QR_URL_PILOTO', 'https://pilotosiatservicios.impuestos.gob.bo/consulta/QR'),
+        Emisor::AMBIENTE_PILOTO     => env('SIAT_QR_URL_PILOTO', 'https://pilotosiat.impuestos.gob.bo/consulta/QR'),
     ],
 
-    'timeout' => env('SIAT_TIMEOUT', 10),
+    'timeout' => (int) env('SIAT_TIMEOUT', 10),
 
-    'verify_ssl' => env('SIAT_VERIFY_SSL', true),
+    'verify_ssl' => filter_var(env('SIAT_VERIFY_SSL', true), FILTER_VALIDATE_BOOL),
 
     'wsdl_cache_dir' => storage_path('app/siat/wsdl'),
-    'wsdl_cache_ttl' => env('SIAT_WSDL_CACHE_TTL', 3600),
+    'wsdl_cache_ttl' => (int) env('SIAT_WSDL_CACHE_TTL', 3600),
 
     'leyenda_defecto' => env(
         'SIAT_LEYENDA_DEFECTO',
@@ -44,11 +44,7 @@ return [
     |--------------------------------------------------------------------------
     | Acceso al Panel de Configuración (/panel)
     |--------------------------------------------------------------------------
-    |
-    | En producción/staging es obligatorio definir PANEL_USER y PANEL_PASSWORD;
-    | si faltan, el middleware devuelve 503 (fail-closed) en vez de dejar el
-    | panel expuesto.
-    |
+    | Credenciales reservadas para el login/protección del panel.
     */
     'panel' => [
         'user'     => env('PANEL_USER'),

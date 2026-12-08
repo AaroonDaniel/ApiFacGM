@@ -12,7 +12,7 @@ return [
     | ej: https://app.tucliente.com,https://otro-sistema.com
     */
     'allowed_origins' => array_values(array_filter(
-        explode(',', (string) env('CORS_ALLOWED_ORIGINS', ''))
+        array_map('trim', explode(',', (string) env('CORS_ALLOWED_ORIGINS', '')))
     )),
 
     /*
