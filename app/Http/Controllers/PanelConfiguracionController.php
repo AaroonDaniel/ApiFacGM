@@ -29,6 +29,7 @@ class PanelConfiguracionController extends Controller
             'puntosVenta' => fn ($q) => $q->orderBy('pvsuc')->orderBy('pvpdv'),
         ])->orderBy('emiid', 'desc')->get();
 
+        $ambientesPorEmisor = $emisores->pluck('emiamb', 'emiid');
         $codigosPorCaja = [];
         $secuenciasPorCaja = [];
 
@@ -38,20 +39,25 @@ class PanelConfiguracionController extends Controller
             ->get();
 
         foreach ($codigosActivos as $codigo) {
-            $clave = "{$codigo->emiid}:{$codigo->scosuc}:{$codigo->scopdv}";
-            $tipo  = strtoupper((string) $codigo->scotipo);
+            $ambEmisor = $ambientesPorEmisor[$codigo->emiid] ?? null;
+            if ($ambEmisor !== null && (int) $codigo->scoamb !== (int) $ambEmisor) {
+                continue;
+            }
 
-            if ($tipo === SiatCodigo::TIPO_CUIS && !isset($codigosPorCaja[$clave]['cuis'])) {
+            $clave = (int) $codigo->emiid . ':' . (int) $codigo->scosuc . ':' . (int) $codigo->scopdv;
+            $tipo  = strtoupper(trim((string) $codigo->scotipo));
+
+            if ($tipo === 'CUIS' && !isset($codigosPorCaja[$clave]['cuis'])) {
                 $codigosPorCaja[$clave]['cuis'] = $codigo;
-            } elseif ($tipo === SiatCodigo::TIPO_CUFD && !isset($codigosPorCaja[$clave]['cufd'])) {
+            } elseif ($tipo === 'CUFD' && !isset($codigosPorCaja[$clave]['cufd'])) {
                 $codigosPorCaja[$clave]['cufd'] = $codigo;
             }
         }
 
         $secuencias = Secuencia::orderBy('sectipodoc')->get();
         foreach ($secuencias as $sec) {
-            $clave = "{$sec->emiid}:{$sec->secsuc}:{$sec->secpdv}";
-            $secuenciasPorCaja[$clave][$sec->sectipodoc] = (int) $sec->secultimo;
+            $clave = (int) $sec->emiid . ':' . (int) $sec->secsuc . ':' . (int) $sec->secpdv;
+            $secuenciasPorCaja[$clave][(int) $sec->sectipodoc] = (int) $sec->secultimo;
         }
 
         return view('panel.configuracion', compact(
@@ -473,13 +479,13 @@ class PanelConfiguracionController extends Controller
             ->with('success', "Sistema '{$sistema->sisnom}' {$estadoTexto} correctamente.");
     }
 
-    private function persistirCuis(Emisor $emisor, int $suc, int$pdv, string $cuisValor, Carbon$vencimiento): void
+    private function persistirCuis(Emisor $emisor, int $suc, int $pdv, string $cuisValor, Carbon $vencimiento): void
     {
-        DB::transaction(function () use ($emisor, $suc,$pdv, $cuisValor,$vencimiento) {
+        DB::transaction(function () use ($emisor, $suc, $pdv, $cuisValor, $vencimiento) {
             Emisor::whereKey($emisor->emiid)->lockForUpdate()->first();
 
             SiatCodigo::where('emiid', $emisor->emiid)
-                ->whereIn('scotipo', [SiatCodigo::TIPO_CUIS, 'cuis'])
+                ->whereIn('scotipo', array_unique([SiatCodigo::TIPO_CUIS, 'CUIS', 'cuis']))
                 ->where('scoamb', $emisor->emiamb)
                 ->where('scosuc', $suc)
                 ->where('scopdv', $pdv)
