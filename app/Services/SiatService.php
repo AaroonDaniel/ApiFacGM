@@ -1231,4 +1231,231 @@ class SiatService
             ? 'ServicioFacturacionElectronica'
             : 'ServicioFacturacionComputarizada';
     }
+
+
+    // ==========================================
+    // VERIFICACIÓN DE NIT Y PUNTOS DE VENTA
+    // ==========================================
+
+    /**
+     * Verifica si un NIT es válido ante el SIN (FacturacionCodigos::verificarNit).
+     * Código 986 = NIT ACTIVO | Código 994 = NIT INEXISTENTE.
+     */
+    public function verificarNit(string $cuis, string $nitParaVerificacion): array
+    {
+        $base = $this->getBaseParameters();
+        unset($base['codigoPuntoVenta']);
+
+        $params = ['SolicitudVerificarNit' => array_merge($base, [
+            'cuis'                => $cuis,
+            'nitParaVerificacion' => $nitParaVerificacion,
+        ])];
+
+        try {
+            $client   = $this->getSoapClient('FacturacionCodigos');
+            $response = $client->verificarNit($params);
+            $r        = $response->RespuestaVerificarNit ?? null;
+
+            $transaccion = (bool) ($r->transaccion ?? false);
+            $mensajes    = $this->normalizarMensajesRecepcion($r);
+            $codigo      = $mensajes[0]['codigo'] ?? null;
+            $descripcion = $mensajes[0]['descripcion'] ?? ($transaccion ? 'NIT ACTIVO' : 'NIT NO VALIDO');
+
+            $this->registrarTransaccion(
+                'verificarNit',
+                $params,
+                $response,
+                $transaccion ? SiatTransaccion::ESTADO_EXITO : SiatTransaccion::ESTADO_RECHAZO
+            );
+
+            return [
+                'success'  => true,
+                'valido'   => $transaccion,
+                'codigo'   => $codigo,
+                'mensaje'  => $descripcion,
+                'mensajes' => $mensajes,
+                'raw'      => $response,
+            ];
+        } catch (SoapFault $fault) {
+            Log::error('SIAT verificarNit: ' . $fault->getMessage());
+            $offline = $this->isNetworkFailure($fault);
+            $this->registrarTransaccion(
+                'verificarNit',
+                $params,
+                $fault->getMessage(),
+                $offline ? SiatTransaccion::ESTADO_OFFLINE : SiatTransaccion::ESTADO_RECHAZO
+            );
+
+            return [
+                'success' => false,
+                'valido'  => false,
+                'offline' => $offline,
+                'mensaje' => $fault->getMessage(),
+            ];
+        }
+    }
+
+    /**
+     * Registra un nuevo Punto de Venta ante el SIN (FacturacionOperaciones::registroPuntoVenta).
+     */
+    public function registroPuntoVenta(
+        string $cuis,
+        int $codigoTipoPuntoVenta,
+        string $nombrePuntoVenta,
+        string $descripcion
+    ): array {
+        $base = $this->getBaseParameters();
+        unset($base['codigoPuntoVenta']);
+
+        $params = ['SolicitudRegistroPuntoVenta' => array_merge($base, [
+            'cuis'                 => $cuis,
+            'codigoTipoPuntoVenta' => $codigoTipoPuntoVenta,
+            'nombrePuntoVenta'     => $nombrePuntoVenta,
+            'descripcion'          => $descripcion,
+        ])];
+
+        try {
+            $client   = $this->getSoapClient('FacturacionOperaciones');
+            $response = $client->registroPuntoVenta($params);
+            $r        = $response->RespuestaRegistroPuntoVenta ?? null;
+
+            if ($r && !empty($r->transaccion)) {
+                $this->registrarTransaccion('registroPuntoVenta', $params, $response, SiatTransaccion::ESTADO_EXITO);
+
+                return [
+                    'success'            => true,
+                    'codigo_punto_venta' => (int) ($r->codigoPuntoVenta ?? 0),
+                    'mensaje'            => 'Punto de venta registrado correctamente ante el SIN.',
+                    'raw'                => $response,
+                ];
+            }
+
+            $this->registrarTransaccion('registroPuntoVenta', $params, $response, SiatTransaccion::ESTADO_RECHAZO);
+
+            return [
+                'success' => false,
+                'mensaje' => $this->extractSiatMessage($r),
+                'raw'     => $response,
+            ];
+        } catch (SoapFault $fault) {
+            Log::error('SIAT registroPuntoVenta: ' . $fault->getMessage());
+            $offline = $this->isNetworkFailure($fault);
+            $this->registrarTransaccion(
+                'registroPuntoVenta',
+                $params,
+                $fault->getMessage(),
+                $offline ? SiatTransaccion::ESTADO_OFFLINE : SiatTransaccion::ESTADO_RECHAZO
+            );
+
+            return ['success' => false, 'offline' => $offline, 'mensaje' => $fault->getMessage()];
+        }
+    }
+
+    /**
+     * Consulta los Puntos de Venta activos de una sucursal (FacturacionOperaciones::consultaPuntoVenta).
+     */
+    public function consultaPuntoVenta(string $cuis): array
+    {
+        $base = $this->getBaseParameters(false);
+        unset($base['codigoPuntoVenta']);
+
+        $params = ['SolicitudConsultaPuntoVenta' => array_merge($base, [
+            'cuis' => $cuis,
+        ])];
+
+        try {
+            $client   = $this->getSoapClient('FacturacionOperaciones');
+            $response = $client->consultaPuntoVenta($params);
+            $r        = $response->RespuestaConsultaPuntoVenta ?? null;
+
+            if ($r && !empty($r->transaccion)) {
+                $lista = $r->listaPuntosVentas ?? [];
+                if (is_object($lista)) {
+                    $lista = [$lista];
+                }
+
+                $puntos = collect($lista)->map(fn ($pv) => [
+                    'codigo' => (int) ($pv->codigoPuntoVenta ?? 0),
+                    'nombre' => $pv->nombrePuntoVenta ?? null,
+                    'tipo'   => $pv->tipoPuntoVenta ?? null,
+                ])->values()->all();
+
+                $this->registrarTransaccion('consultaPuntoVenta', $params, $response, SiatTransaccion::ESTADO_EXITO);
+
+                return [
+                    'success'      => true,
+                    'puntos_venta' => $puntos,
+                    'raw'          => $response,
+                ];
+            }
+
+            $this->registrarTransaccion('consultaPuntoVenta', $params, $response, SiatTransaccion::ESTADO_RECHAZO);
+
+            return [
+                'success' => false,
+                'mensaje' => $this->extractSiatMessage($r),
+                'raw'     => $response,
+            ];
+        } catch (SoapFault $fault) {
+            Log::error('SIAT consultaPuntoVenta: ' . $fault->getMessage());
+            $offline = $this->isNetworkFailure($fault);
+            $this->registrarTransaccion(
+                'consultaPuntoVenta',
+                $params,
+                $fault->getMessage(),
+                $offline ? SiatTransaccion::ESTADO_OFFLINE : SiatTransaccion::ESTADO_RECHAZO
+            );
+
+            return ['success' => false, 'offline' => $offline, 'mensaje' => $fault->getMessage()];
+        }
+    }
+
+    /**
+     * Cierra un Punto de Venta ante el SIN (FacturacionOperaciones::cierrePuntoVenta).
+     */
+    public function cierrePuntoVenta(string $cuis, int $codigoPuntoVenta): array
+    {
+        $base = $this->getBaseParameters(false);
+
+        $params = ['SolicitudCierrePuntoVenta' => array_merge($base, [
+            'cuis'             => $cuis,
+            'codigoPuntoVenta' => $codigoPuntoVenta,
+        ])];
+
+        try {
+            $client   = $this->getSoapClient('FacturacionOperaciones');
+            $response = $client->cierrePuntoVenta($params);
+            $r        = $response->RespuestaCierrePuntoVenta ?? null;
+
+            if ($r && !empty($r->transaccion)) {
+                $this->registrarTransaccion('cierrePuntoVenta', $params, $response, SiatTransaccion::ESTADO_EXITO);
+
+                return [
+                    'success'            => true,
+                    'codigo_punto_venta' => (int) ($r->codigoPuntoVenta ?? $codigoPuntoVenta),
+                    'mensaje'            => 'Punto de venta cerrado correctamente ante el SIN.',
+                    'raw'                => $response,
+                ];
+            }
+
+            $this->registrarTransaccion('cierrePuntoVenta', $params, $response, SiatTransaccion::ESTADO_RECHAZO);
+
+            return [
+                'success' => false,
+                'mensaje' => $this->extractSiatMessage($r),
+                'raw'     => $response,
+            ];
+        } catch (SoapFault $fault) {
+            Log::error('SIAT cierrePuntoVenta: ' . $fault->getMessage());
+            $offline = $this->isNetworkFailure($fault);
+            $this->registrarTransaccion(
+                'cierrePuntoVenta',
+                $params,
+                $fault->getMessage(),
+                $offline ? SiatTransaccion::ESTADO_OFFLINE : SiatTransaccion::ESTADO_RECHAZO
+            );
+
+            return ['success' => false, 'offline' => $offline, 'mensaje' => $fault->getMessage()];
+        }
+    }
 }
