@@ -26,7 +26,7 @@
                     <h1>ApiFacGM — Consola de Configuración</h1>
                     <p>Configura sistemas cliente, emisores, sucursales/cajas y credenciales SIAT en 4 pasos</p>
                 </div>
-                <a href="/test-factura.html" class="btn-tester">Probar Emisión &rarr;</a>
+                <a href="{{ route('dev.test-factura') }}" class="btn-tester">Probar Emisión &rarr;</a>
             </div>
 
             <nav class="step-nav" aria-label="Pasos de configuración">
@@ -554,7 +554,7 @@
                                 @csrf
                                 <div class="actions">
                                     <button type="submit" class="btn btn-emerald">Sincronizar Todos los Catálogos SIAT</button>
-                                    <a href="/test-factura.html" class="btn btn-emerald" style="text-decoration:none;">Ir a Emitir Factura &rarr;</a>
+                                    <a href="{{ route('dev.test-factura') }}" class="btn btn-emerald" style="text-decoration:none;">Ir a Emitir Factura &rarr;</a>
                                 </div>
                             </form>
                         </div>

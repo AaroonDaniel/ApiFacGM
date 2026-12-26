@@ -2,17 +2,13 @@
 
 namespace App\Http\Controllers;
 
-use Symfony\Component\HttpFoundation\BinaryFileResponse;
+use Illuminate\View\View;
 
 class DevTestFacturaController extends Controller
 {
-    public function __invoke(): BinaryFileResponse
+    public function __invoke(): View
     {
         abort_unless(app()->isLocal(), 404);
-
-        return response()->file(
-            resource_path('dev/test-factura.html'),
-            ['Content-Type' => 'text/html; charset=UTF-8']
-        );
+        return view('dev.test-factura');
     }
 }
